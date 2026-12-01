@@ -6,27 +6,15 @@
   </p>
 
   <p>
-    <a href="https://github.com/MiguelCiav/chil/actions/workflows/ci.yml">
       <img src="https://github.com/MiguelCiav/chil/actions/workflows/ci.yml/badge.svg" alt="CI" />
-    </a>
-    <a href="https://sonarcloud.io/summary/new_code?id=MiguelCiav_chil">
       <img src="https://sonarcloud.io/api/project_badges/measure?project=MiguelCiav_chil&metric=alert_status" alt="SonarCloud Quality Gate" />
-    </a>
-    <a href="https://sonarcloud.io/summary/new_code?id=MiguelCiav_chil">
       <img src="https://sonarcloud.io/api/project_badges/measure?project=MiguelCiav_chil&metric=coverage" alt="SonarCloud Coverage" />
-    </a>
-    <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" />
-    </a>
   </p>
 
   <p>
-    <a href="AGENTS.md">
       <img src="https://img.shields.io/badge/AI--Agent_Friendly-AGENTS.md-8C4E37" alt="AI-Agent Friendly" />
-    </a>
-    <a href="docs/designs/SITEMAP.md">
       <img src="https://img.shields.io/badge/Built_with-Elephant--Goldfish_Model_(EGM)-5B4B8A" alt="Built with Elephant-Goldfish Model (EGM)" />
-    </a>
   </p>
 </div>
 
