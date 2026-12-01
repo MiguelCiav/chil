@@ -15,20 +15,12 @@
     <a href="https://sonarcloud.io/summary/new_code?id=MiguelCiav_chil">
       <img src="https://sonarcloud.io/api/project_badges/measure?project=MiguelCiav_chil&metric=coverage" alt="SonarCloud Coverage" />
     </a>
-    <img src="https://img.shields.io/badge/Node.js-v22-339933?logo=nodedotjs&logoColor=white" alt="Node.js v22" />
-    <img src="https://img.shields.io/badge/Tested%20with-Vitest-6E9F18?logo=vitest&logoColor=white" alt="Vitest" />
     <a href="LICENSE">
       <img src="https://img.shields.io/badge/License-GPL--3.0-blue.svg" alt="License: GPL-3.0" />
     </a>
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=0A0A0A" alt="React 19" />
-    <img src="https://img.shields.io/badge/TypeScript-5.8-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
-    <img src="https://img.shields.io/badge/Vite-7-646CFF?logo=vite&logoColor=white" alt="Vite" />
-    <img src="https://img.shields.io/badge/Tailwind_CSS-4-06B6D4?logo=tailwindcss&logoColor=white" alt="Tailwind CSS 4" />
-    <img src="https://img.shields.io/badge/Firebase-12-DD2C00?logo=firebase&logoColor=white" alt="Firebase" />
-    <img src="https://img.shields.io/badge/Vercel-Scraper_API-000000?logo=vercel&logoColor=white" alt="Vercel Scraper API" />
     <a href="AGENTS.md">
       <img src="https://img.shields.io/badge/AI--Agent_Friendly-AGENTS.md-8C4E37" alt="AI-Agent Friendly" />
     </a>
