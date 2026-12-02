@@ -6,7 +6,7 @@ import {
   useReactTable,
   Row
 } from '@tanstack/react-table';
-import { Download, AlertCircle } from 'lucide-react';
+import { Download, AlertCircle, History } from 'lucide-react';
 
 import {
   Card,
@@ -20,26 +20,18 @@ import {
 import {
   buildCommonFilterBadges,
   FilterCard,
+  HistoricalScopeBar,
   MemberStatusBadge,
   HierarchyFilterSelects
 } from '../../../domain/components';
 import {
-  getAllBatches,
-  getAllMembers,
-  getHierarchyData,
   getRecognitionBadgeStyle,
   getRecognitionName
 } from '../../batches/api';
 import {
-  getAllRecognitionTypes,
-  RecognitionType
-} from '../../recognitions';
-import {
   Batch,
+  HierarchyData,
   ScoutMember,
-  Region,
-  District,
-  ScoutGroup,
   getUnitBadge,
   getUnitLabel
 } from '../../../types';
@@ -58,8 +50,15 @@ import {
   resolveHierarchyName,
   getFilteredSummaryRows
 } from '../utils/summaryHelpers';
+import { FullHistoryExportModal } from './FullHistoryExportModal';
 import { useAuth } from '../../auth';
+import { useScopedMembersData } from '../../../hooks/useScopedMembersData';
 import { resolveMemberHierarchy } from '../../../utils/memberHierarchy';
+import {
+  buildDatePeriodOptions,
+  getRecentTwoYearsLabel,
+  selectBatchIdsForPeriod
+} from '../../../utils/datePeriod';
 
 export type {
   MemberTypeFilter,
@@ -162,28 +161,126 @@ const SUMMARY_COLUMNS: ColumnDef<SummaryRowData>[] = [
   { accessorKey: 'groupName', header: 'GRUPO', cell: renderGroupCell }
 ];
 
+function buildSummaryRows(
+  batches: readonly Batch[],
+  members: readonly ScoutMember[],
+  hierarchy: HierarchyData,
+  resolveRecognitionName: (recType?: string) => string
+): SummaryRowData[] {
+  const { regions, districts, groups } = hierarchy;
+  const batchMap = new Map<number, Batch>();
+  batches.forEach((b) => batchMap.set(b.id, b));
+
+  return members.map((m, idx) => {
+    const batch = m.batch_id !== undefined ? batchMap.get(m.batch_id) : undefined;
+    const resolved = resolveMemberHierarchy(m, batch, { regions, districts, groups });
+
+    const regionObj = regions.find((r) => r.id === resolved.regionId);
+    const districtObj = districts.find((d) => d.id === resolved.districtId);
+    const groupObj = groups.find((g) => g.id === resolved.groupId);
+
+    const recType = batch?.recognition_type;
+    const recName = resolveRecognitionName(recType);
+
+    const issueDate = batch?.created_at ? formatBatchDate(batch.created_at) : '-';
+    const batchCode = batch ? formatBatchCode(batch.id, batch.created_at) : '#000';
+    const unitLabel = getUnitLabel(m.unit);
+    const memberTypeLabel = getMemberTypeLabel(m.member_type);
+    const statusLabel = getMemberStatusLabel(m.status);
+
+    const regionName = resolved.isNationalInstitutional
+      ? 'Nacional'
+      : resolveHierarchyName(resolved.regionId, regionObj?.name);
+    const districtName = resolveHierarchyName(resolved.districtId, districtObj?.name);
+    const groupName = resolveHierarchyName(resolved.groupId, groupObj?.name);
+
+    const rawFullName = `${m.first_names ?? ''} ${m.last_names ?? ''}`.trim();
+    const fullName = rawFullName.length > 0 ? rawFullName : '-';
+
+    return {
+      id: m.recognition_code
+        ? `${m.recognition_code}-${batch?.id ?? '0'}`
+        : `${m.identity}-${batch?.id ?? '0'}-${idx}`,
+      issueDate,
+      rawDate: batch?.created_at ?? '',
+      batchId: batch?.id ?? 0,
+      batchCode,
+      recognitionId: recType ?? '',
+      recognitionName: recName,
+      identity: m.identity ?? '-',
+      firstName: m.first_names ?? '',
+      lastName: m.last_names ?? '',
+      fullName,
+      unit: m.unit,
+      unitLabel,
+      memberType: m.member_type,
+      memberTypeLabel,
+      status: m.status,
+      statusLabel,
+      exceptionalReason: m.exceptional_reason ?? '',
+      recognitionCode: m.recognition_code ?? '-',
+      regionId: resolved.regionId,
+      districtId: resolved.districtId,
+      groupId: resolved.groupId,
+      isNationalInstitutional: resolved.isNationalInstitutional,
+      regionName,
+      districtName,
+      groupName
+    };
+  });
+}
+
 export const SummaryView: React.FC = () => {
   const { user } = useAuth();
-  const [batches, setBatches] = useState<Batch[]>([]);
-  const [members, setMembers] = useState<ScoutMember[]>([]);
-  const [regions, setRegions] = useState<Region[]>([]);
-  const [districts, setDistricts] = useState<District[]>([]);
-  const [groups, setGroups] = useState<ScoutGroup[]>([]);
-  const [recognitionTypes, setRecognitionTypes] = useState<RecognitionType[]>([]);
-  const [loading, setLoading] = useState(true);
-
   const [filters, setFilters] = useState<SummaryFilterValues>(INITIAL_SUMMARY_FILTER_VALUES);
+  const [isExportModalOpen, setIsExportModalOpen] = useState(false);
+
   const updateFilter = useCallback(<K extends keyof SummaryFilterValues>(
     key: K,
     value: SummaryFilterValues[K]
   ) => {
-    setFilters(prev => ({ ...prev, [key]: value }));
+    setFilters((prev) => ({ ...prev, [key]: value }));
   }, []);
+
+  const periodOptions = useMemo(() => buildDatePeriodOptions(), []);
+
+  const selectRequiredBatchIds = useCallback(
+    (allBatches: Batch[]) =>
+      selectBatchIdsForPeriod(
+        allBatches,
+        filters.selectedDatePeriod,
+        filters.customStartDate,
+        filters.customEndDate
+      ),
+    [filters.selectedDatePeriod, filters.customStartDate, filters.customEndDate]
+  );
+
+  const {
+    batches,
+    members,
+    hierarchy,
+    recognitionTypes,
+    loadedBatchIds,
+    loading,
+    loadingHistory,
+    error: loadError,
+    historyError,
+    refresh: loadSummaryData,
+    retryHistoryLoad,
+    loadAllHistory,
+    unloadedOlderBatchCount,
+    unloadedOlderMemberCount,
+    isFullHistoryLoaded
+  } = useScopedMembersData({
+    userId: user?.uid,
+    selectRequiredBatchIds
+  });
+
+  const { regions, districts, groups } = hierarchy;
 
   // Toast feedback state
   const [showToast, setShowToast] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
-  const [loadError, setLoadError] = useState<string | null>(null);
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -194,7 +291,7 @@ export const SummaryView: React.FC = () => {
     };
   }, []);
 
-  const triggerToast = (msg: string) => {
+  const triggerToast = useCallback((msg: string) => {
     if (toastTimeoutRef.current) {
       clearTimeout(toastTimeoutRef.current);
     }
@@ -203,107 +300,24 @@ export const SummaryView: React.FC = () => {
     toastTimeoutRef.current = setTimeout(() => {
       setShowToast(false);
     }, 4000);
-  };
+  }, []);
 
-  const loadSummaryData = useCallback(() => {
-    setLoading(true);
-    setLoadError(null);
-    Promise.all([
-      getAllBatches(user?.uid),
-      getAllMembers(user?.uid),
-      getHierarchyData(),
-      getAllRecognitionTypes(user?.uid)
-    ])
-      .then(([batchList, memberList, hierarchy, recTypes]) => {
-        setBatches(batchList ?? []);
-        setMembers(memberList ?? []);
-        setRegions(hierarchy.regions ?? []);
-        setDistricts(hierarchy.districts ?? []);
-        setGroups(hierarchy.groups ?? []);
-        setRecognitionTypes(recTypes ?? []);
-      })
-      .catch(err => {
-        console.error('Error loading summary data:', err);
-        setLoadError('No se pudo cargar el resumen general de reconocimientos.');
-      })
-      .finally(() => {
-        setLoading(false);
-      });
-  }, [user?.uid]);
-
-  useEffect(() => {
-    loadSummaryData();
-  }, [loadSummaryData]);
-
-  const resolveRecognitionName = useCallback((recType?: string) => {
-    if (!recType) return '-';
-    const found = recognitionTypes.find(
-      r => r.id === recType || r.name.toLowerCase() === recType.toLowerCase()
-    );
-    return found ? found.name : getRecognitionName(recType);
-  }, [recognitionTypes]);
+  const resolveRecognitionName = useCallback(
+    (recType?: string) => {
+      if (!recType) return '-';
+      const found = recognitionTypes.find(
+        (r) => r.id === recType || r.name.toLowerCase() === recType.toLowerCase()
+      );
+      return found ? found.name : getRecognitionName(recType);
+    },
+    [recognitionTypes]
+  );
 
   // Master Flat Data Aggregation
-  const flatData = useMemo<SummaryRowData[]>(() => {
-    const batchMap = new Map<number, Batch>();
-    batches.forEach(b => batchMap.set(b.id, b));
-
-    return members.map((m, idx) => {
-      const batch = m.batch_id !== undefined ? batchMap.get(m.batch_id) : undefined;
-      const resolved = resolveMemberHierarchy(m, batch, { regions, districts, groups });
-
-      const regionObj = regions.find(r => r.id === resolved.regionId);
-      const districtObj = districts.find(d => d.id === resolved.districtId);
-      const groupObj = groups.find(g => g.id === resolved.groupId);
-
-      const recType = batch?.recognition_type;
-      const recName = resolveRecognitionName(recType);
-
-      const issueDate = batch?.created_at ? formatBatchDate(batch.created_at) : '-';
-      const batchCode = batch ? formatBatchCode(batch.id, batch.created_at) : '#000';
-      const unitLabel = getUnitLabel(m.unit);
-      const memberTypeLabel = getMemberTypeLabel(m.member_type);
-      const statusLabel = getMemberStatusLabel(m.status);
-
-      const regionName = resolved.isNationalInstitutional
-        ? 'Nacional'
-        : resolveHierarchyName(resolved.regionId, regionObj?.name);
-      const districtName = resolveHierarchyName(resolved.districtId, districtObj?.name);
-      const groupName = resolveHierarchyName(resolved.groupId, groupObj?.name);
-
-      const rawFullName = `${m.first_names ?? ''} ${m.last_names ?? ''}`.trim();
-      const fullName = rawFullName.length > 0 ? rawFullName : '-';
-
-      return {
-        id: m.recognition_code ? `${m.recognition_code}-${batch?.id ?? '0'}` : `${m.identity}-${batch?.id ?? '0'}-${idx}`,
-        issueDate,
-        rawDate: batch?.created_at ?? '',
-        batchId: batch?.id ?? 0,
-        batchCode,
-        recognitionId: recType ?? '',
-        recognitionName: recName,
-        identity: m.identity ?? '-',
-        firstName: m.first_names ?? '',
-        lastName: m.last_names ?? '',
-        fullName,
-        unit: m.unit,
-        unitLabel,
-        memberType: m.member_type,
-        memberTypeLabel,
-        status: m.status,
-        statusLabel,
-        exceptionalReason: m.exceptional_reason ?? '',
-        recognitionCode: m.recognition_code ?? '-',
-        regionId: resolved.regionId,
-        districtId: resolved.districtId,
-        groupId: resolved.groupId,
-        isNationalInstitutional: resolved.isNationalInstitutional,
-        regionName,
-        districtName,
-        groupName
-      };
-    });
-  }, [batches, members, regions, districts, groups, resolveRecognitionName]);
+  const flatData = useMemo<SummaryRowData[]>(
+    () => buildSummaryRows(batches, members, hierarchy, resolveRecognitionName),
+    [batches, members, hierarchy, resolveRecognitionName]
+  );
 
   const filteredData = useMemo(() => {
     return getFilteredSummaryRows(flatData, {
@@ -316,6 +330,47 @@ export const SummaryView: React.FC = () => {
 
   const hasActiveFilters = useMemo(() => hasActiveSummaryFilters(filters), [filters]);
 
+  const onlyRecentTwoYearsLoaded = useMemo(() => {
+    const recentIds = new Set(selectBatchIdsForPeriod(batches, 'recent-2-years'));
+    for (const id of loadedBatchIds) {
+      if (!recentIds.has(id)) {
+        return false;
+      }
+    }
+    return true;
+  }, [batches, loadedBatchIds]);
+
+  const scopeLabel = useMemo(() => {
+    if (isFullHistoryLoaded && filters.selectedDatePeriod === 'all') {
+      return 'Todo el histórico';
+    }
+    if (filters.selectedDatePeriod === 'recent-2-years') {
+      return getRecentTwoYearsLabel();
+    }
+    if (filters.selectedDatePeriod === 'custom') {
+      if (filters.customStartDate && filters.customEndDate) {
+        return `${filters.customStartDate} a ${filters.customEndDate}`;
+      }
+      if (filters.customStartDate) {
+        return `Desde ${filters.customStartDate}`;
+      }
+      if (filters.customEndDate) {
+        return `Hasta ${filters.customEndDate}`;
+      }
+      return getRecentTwoYearsLabel();
+    }
+    return (
+      periodOptions.find((o) => o.value === filters.selectedDatePeriod)?.label ??
+      getRecentTwoYearsLabel()
+    );
+  }, [
+    isFullHistoryLoaded,
+    filters.selectedDatePeriod,
+    filters.customStartDate,
+    filters.customEndDate,
+    periodOptions
+  ]);
+
   const activeFilterBadges = useMemo(() => {
     const badges = buildCommonFilterBadges({
       recognition: {
@@ -327,7 +382,7 @@ export const SummaryView: React.FC = () => {
         id: filters.selectedRegion,
         options: regions,
         onRemove: () =>
-          setFilters(prev => ({
+          setFilters((prev) => ({
             ...prev,
             selectedRegion: '',
             selectedDistrict: '',
@@ -338,7 +393,7 @@ export const SummaryView: React.FC = () => {
         id: filters.selectedDistrict,
         options: districts,
         onRemove: () =>
-          setFilters(prev => ({
+          setFilters((prev) => ({
             ...prev,
             selectedDistrict: '',
             selectedGroup: ''
@@ -351,12 +406,13 @@ export const SummaryView: React.FC = () => {
       },
       period: {
         value: filters.selectedDatePeriod,
+        defaultValue: 'recent-2-years',
         startDate: filters.customStartDate,
         endDate: filters.customEndDate,
         onRemove: () =>
-          setFilters(prev => ({
+          setFilters((prev) => ({
             ...prev,
-            selectedDatePeriod: 'all',
+            selectedDatePeriod: 'recent-2-years',
             customStartDate: '',
             customEndDate: ''
           }))
@@ -400,13 +456,64 @@ export const SummaryView: React.FC = () => {
     setFilters(INITIAL_SUMMARY_FILTER_VALUES);
   };
 
+  const handleExpandAllHistory = useCallback(() => {
+    void loadAllHistory()
+      .then(() => {
+        setFilters((prev) => ({
+          ...prev,
+          selectedDatePeriod: 'all',
+          customStartDate: '',
+          customEndDate: ''
+        }));
+      })
+      .catch(() => {
+        // Error banner is surfaced via historyError state
+      });
+  }, [loadAllHistory]);
+
   const handleExportAll = () => {
+    if (unloadedOlderBatchCount > 0) {
+      setIsExportModalOpen(true);
+      return;
+    }
     exportToExcel(flatData);
     triggerToast(`¡Todos los registros (${flatData.length}) han sido exportados exitosamente!`);
   };
 
+  const handleExportLoadedFromModal = () => {
+    exportToExcel(flatData);
+    setIsExportModalOpen(false);
+    const currentYear = new Date().getFullYear();
+    const rangeLabel = onlyRecentTwoYearsLoaded
+      ? `${currentYear - 1}–${currentYear}`
+      : 'cargados';
+    triggerToast(`Se exportaron ${flatData.length} registros (alcance ${rangeLabel}).`);
+  };
+
+  const handleLoadAndExportAllFromModal = async () => {
+    const allMembers = await loadAllHistory();
+    const allRows = buildSummaryRows(batches, allMembers, hierarchy, resolveRecognitionName);
+    exportToExcel(allRows);
+    setFilters((prev) => ({
+      ...prev,
+      selectedDatePeriod: 'all',
+      customStartDate: '',
+      customEndDate: ''
+    }));
+    setIsExportModalOpen(false);
+    triggerToast(`¡Todos los registros (${allRows.length}) han sido exportados exitosamente!`);
+  };
+
   const handleExport = () => {
     exportToExcel(filteredData);
+    if (unloadedOlderBatchCount > 0) {
+      const currentYear = new Date().getFullYear();
+      const shortScope = onlyRecentTwoYearsLoaded
+        ? `${currentYear - 1}–${currentYear}`
+        : scopeLabel;
+      triggerToast(`Se exportaron ${filteredData.length} registros (alcance ${shortScope}).`);
+      return;
+    }
     triggerToast(`¡Registros exportados exitosamente (${filteredData.length})!`);
   };
 
@@ -452,7 +559,7 @@ export const SummaryView: React.FC = () => {
             type="button"
             variant={hasActiveFilters ? 'outline' : 'primary'}
             onClick={handleExportAll}
-            disabled={flatData.length === 0}
+            disabled={batches.length === 0}
             icon={<Download className="w-4 h-4" />}
             className="whitespace-nowrap"
             aria-label="Exportar todo"
@@ -476,22 +583,27 @@ export const SummaryView: React.FC = () => {
       </div>
 
       {loadError && (
-        <ErrorAlert variant="inline" message={loadError} onRetry={loadSummaryData} />
+        <ErrorAlert
+          variant="inline"
+          message="No se pudo cargar el resumen general de reconocimientos."
+          onRetry={loadSummaryData}
+        />
       )}
 
       {/* Filter Controls Bar */}
       <FilterCard
         searchValue={filters.searchTerm}
-        onSearchChange={val => updateFilter('searchTerm', val)}
+        onSearchChange={(val) => updateFilter('searchTerm', val)}
         searchPlaceholder="Buscar por nombre, cédula, lote, reconocimiento, código, región, distrito, grupo..."
         searchAriaLabel="Búsqueda global"
         period={filters.selectedDatePeriod}
-        onPeriodChange={val => updateFilter('selectedDatePeriod', val)}
+        periodOptions={periodOptions}
+        onPeriodChange={(val) => updateFilter('selectedDatePeriod', val)}
         periodSelectId="summary-filter-period"
         customStartDate={filters.customStartDate}
         customEndDate={filters.customEndDate}
-        onCustomStartDateChange={val => updateFilter('customStartDate', val)}
-        onCustomEndDateChange={val => updateFilter('customEndDate', val)}
+        onCustomStartDateChange={(val) => updateFilter('customStartDate', val)}
+        onCustomEndDateChange={(val) => updateFilter('customEndDate', val)}
         customStartId="summary-custom-start"
         customEndId="summary-custom-end"
         hasActiveFilters={hasActiveFilters}
@@ -505,11 +617,13 @@ export const SummaryView: React.FC = () => {
           size="sm"
           aria-label="Filtrar por reconocimiento"
           value={filters.selectedRecognition}
-          onChange={e => updateFilter('selectedRecognition', e.target.value)}
+          onChange={(e) => updateFilter('selectedRecognition', e.target.value)}
         >
           <option value="">Todos los reconocimientos</option>
-          {recognitionTypes.map(r => (
-            <option key={r.id} value={r.id}>{r.name}</option>
+          {recognitionTypes.map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.name}
+            </option>
           ))}
         </Select>
 
@@ -521,9 +635,9 @@ export const SummaryView: React.FC = () => {
           districtId={filters.selectedDistrict}
           groupId={filters.selectedGroup}
           showGroup
-          onRegionChange={val => updateFilter('selectedRegion', val)}
-          onDistrictChange={val => updateFilter('selectedDistrict', val)}
-          onGroupChange={val => updateFilter('selectedGroup', val)}
+          onRegionChange={(val) => updateFilter('selectedRegion', val)}
+          onDistrictChange={(val) => updateFilter('selectedDistrict', val)}
+          onGroupChange={(val) => updateFilter('selectedGroup', val)}
         />
 
         <Select
@@ -532,7 +646,7 @@ export const SummaryView: React.FC = () => {
           size="sm"
           aria-label="Filtrar por unidad"
           value={filters.selectedUnit}
-          onChange={e => updateFilter('selectedUnit', e.target.value)}
+          onChange={(e) => updateFilter('selectedUnit', e.target.value)}
         >
           <option value="">Todas las unidades</option>
           <option value="manada">Manada</option>
@@ -549,7 +663,7 @@ export const SummaryView: React.FC = () => {
           size="sm"
           aria-label="Filtrar por tipo de miembro"
           value={filters.selectedMemberType}
-          onChange={e => updateFilter('selectedMemberType', e.target.value as MemberTypeFilter)}
+          onChange={(e) => updateFilter('selectedMemberType', e.target.value as MemberTypeFilter)}
         >
           <option value="all">Todos los tipos</option>
           <option value="young">Jóvenes</option>
@@ -562,7 +676,7 @@ export const SummaryView: React.FC = () => {
           size="sm"
           aria-label="Filtrar por estatus"
           value={filters.selectedStatus}
-          onChange={e => updateFilter('selectedStatus', e.target.value as RegistryStatusFilter)}
+          onChange={(e) => updateFilter('selectedStatus', e.target.value as RegistryStatusFilter)}
         >
           <option value="all">Todos los estatus</option>
           <option value="active">Registro Válido</option>
@@ -570,6 +684,26 @@ export const SummaryView: React.FC = () => {
           <option value="pending">Registro Inválido</option>
         </Select>
       </FilterCard>
+
+      {!loading && !loadError && (
+        <HistoricalScopeBar
+          scopeLabel={scopeLabel}
+          loadedBatchCount={loadedBatchIds.size}
+          totalBatchCount={batches.length}
+          unloadedOlderBatchCount={unloadedOlderBatchCount}
+          unloadedOlderMemberCount={unloadedOlderMemberCount}
+          loadingHistory={loadingHistory}
+          onLoadAllHistory={handleExpandAllHistory}
+        />
+      )}
+
+      {historyError && (
+        <ErrorAlert
+          variant="inline"
+          message={historyError}
+          onRetry={retryHistoryLoad}
+        />
+      )}
 
       {/* TanStack Table Container */}
       <Card>
@@ -587,6 +721,20 @@ export const SummaryView: React.FC = () => {
               <p className="text-xs text-neutral/75">
                 Ajuste el término de búsqueda o modifique los filtros activos.
               </p>
+              {unloadedOlderBatchCount > 0 && (
+                <div className="pt-2 flex justify-center">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleExpandAllHistory}
+                    disabled={loadingHistory}
+                    icon={<History className="w-3.5 h-3.5" />}
+                  >
+                    Buscar en todo el histórico
+                  </Button>
+                </div>
+              )}
             </div>
           }
         />
@@ -601,6 +749,17 @@ export const SummaryView: React.FC = () => {
           pageSizeOptions={[10, 25, 50, 100]}
         />
       </Card>
+
+      <FullHistoryExportModal
+        isOpen={isExportModalOpen}
+        onClose={() => setIsExportModalOpen(false)}
+        loadedRecordCount={flatData.length}
+        unloadedOlderBatchCount={unloadedOlderBatchCount}
+        unloadedOlderMemberCount={unloadedOlderMemberCount}
+        onlyRecentTwoYearsLoaded={onlyRecentTwoYearsLoaded}
+        onExportLoaded={handleExportLoadedFromModal}
+        onLoadAndExportAll={handleLoadAndExportAllFromModal}
+      />
     </div>
   );
 };

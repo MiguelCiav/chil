@@ -7,7 +7,7 @@ import {
 } from 'lucide-react';
 import { getRecognitionBadgeStyle } from '../../api';
 import type {
-  CompletenessStatus,
+  BatchListCompletenessStatus,
   TerritorialToken
 } from '../../utils/batchTerritorial';
 import {
@@ -88,10 +88,11 @@ export function renderBatchCompletenessCell(info: {
   row: { original: BatchRowData };
 }) {
   const { completenessStatus, completenessLabel } = info.row.original;
-  const styleByStatus: Record<CompletenessStatus, string> = {
+  const styleByStatus: Record<BatchListCompletenessStatus, string> = {
     complete: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
     pending: 'bg-amber-50 text-amber-700 border border-amber-200',
-    empty: 'bg-gray-100 text-neutral/60 border border-gray-200'
+    empty: 'bg-gray-100 text-neutral/60 border border-gray-200',
+    unknown: 'bg-slate-100 text-neutral/70 border border-slate-200'
   };
 
   return (
@@ -114,8 +115,12 @@ export function renderBatchRecognitionCell(info: { getValue: () => unknown }) {
 }
 
 export function renderBatchMembersCell(info: { getValue: () => unknown }) {
+  const count = info.getValue() as number | null;
+  if (count === null) {
+    return <span className="font-medium text-neutral/60">—</span>;
+  }
   return (
-    <span className="font-medium text-neutral">{info.getValue() as number} Miembros</span>
+    <span className="font-medium text-neutral">{count} Miembros</span>
   );
 }
 
@@ -167,9 +172,9 @@ export function renderBatchActionsCell(props: BatchActionsCellProps) {
               setOpenActionMenuId(null);
               handleDownloadPDF(rowData.id);
             }}
-            disabled={downloadingId === rowData.id || rowData.eligibleCount === 0}
+            disabled={downloadingId === rowData.id || (rowData.hasSummary && rowData.eligibleCount === 0)}
             title={
-              rowData.eligibleCount === 0
+              rowData.hasSummary && rowData.eligibleCount === 0
                 ? 'No hay miembros habilitados (activos o con emisión excepcional) en este lote para generar reconocimientos'
                 : undefined
             }

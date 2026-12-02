@@ -36,7 +36,7 @@ export const INITIAL_SUMMARY_FILTER_VALUES: SummaryFilterValues = {
   selectedUnit: '',
   selectedMemberType: 'all',
   selectedStatus: 'all',
-  selectedDatePeriod: 'all',
+  selectedDatePeriod: 'recent-2-years',
   customStartDate: '',
   customEndDate: ''
 };
@@ -58,7 +58,7 @@ export function hasActiveSummaryFilters(filters: SummaryFilterValues): boolean {
     filters.selectedUnit !== '' ||
     filters.selectedMemberType !== 'all' ||
     filters.selectedStatus !== 'all' ||
-    filters.selectedDatePeriod !== 'all' ||
+    filters.selectedDatePeriod !== 'recent-2-years' ||
     filters.customStartDate !== '' ||
     filters.customEndDate !== ''
   );

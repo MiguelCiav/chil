@@ -3,14 +3,15 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import { SummaryView } from '../SummaryView';
 import * as batchApi from '../../../batches/api';
-import * as recognitionApi from '../../../recognitions';
+import * as recognitionApi from '../../../recognitions/api';
 import * as excelExportModule from '../../utils/excelExport';
 import { Batch, ScoutMember } from '../../../../types';
-import { RecognitionType } from '../../../recognitions';
+import { RecognitionType } from '../../../recognitions/types';
 
 vi.mock('../../../batches/api', () => ({
   getAllBatches: vi.fn(),
   getAllMembers: vi.fn(),
+  getMembersByBatchIds: vi.fn(),
   getHierarchyData: vi.fn(),
   getRecognitionBadgeStyle: vi.fn(() => ({
     bg: 'bg-amber-100',
@@ -26,7 +27,7 @@ vi.mock('../../../batches/api', () => ({
   })
 }));
 
-vi.mock('../../../recognitions', () => ({
+vi.mock('../../../recognitions/api', () => ({
   getAllRecognitionTypes: vi.fn()
 }));
 
@@ -134,6 +135,10 @@ describe('SummaryView component', () => {
     vi.clearAllMocks();
     vi.mocked(batchApi.getAllBatches).mockResolvedValue(mockBatches);
     vi.mocked(batchApi.getAllMembers).mockResolvedValue(mockMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockImplementation(async (batchIds) => {
+      const idSet = new Set(batchIds);
+      return mockMembers.filter((m) => m.batch_id !== undefined && idSet.has(m.batch_id));
+    });
     vi.mocked(batchApi.getHierarchyData).mockResolvedValue(mockHierarchy);
     vi.mocked(recognitionApi.getAllRecognitionTypes).mockResolvedValue(mockRecTypes);
   });
@@ -510,7 +515,7 @@ describe('SummaryView component', () => {
       recognition_code: `REC-${i + 1}`
     }));
 
-    vi.mocked(batchApi.getAllMembers).mockResolvedValueOnce(manyMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValueOnce(manyMembers);
 
     render(
       <MemoryRouter>
@@ -581,7 +586,7 @@ describe('SummaryView component', () => {
       }
     ];
 
-    vi.mocked(batchApi.getAllMembers).mockResolvedValueOnce(unitMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValueOnce(unitMembers);
     vi.mocked(batchApi.getAllBatches).mockResolvedValueOnce(mockBatches);
     vi.mocked(batchApi.getHierarchyData).mockResolvedValueOnce(mockHierarchy);
 
@@ -673,7 +678,7 @@ describe('SummaryView component', () => {
     ];
 
     vi.mocked(batchApi.getAllBatches).mockResolvedValueOnce(mixedBatches);
-    vi.mocked(batchApi.getAllMembers).mockResolvedValueOnce(mixedMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValueOnce(mixedMembers);
     vi.mocked(batchApi.getHierarchyData).mockResolvedValueOnce({
       ...mockHierarchy,
       districts: [
@@ -722,5 +727,102 @@ describe('SummaryView component', () => {
     fireEvent.change(regionSelect, { target: { value: '1' } });
     expect(screen.getByText('Laura')).toBeInTheDocument();
     expect(screen.queryByText('Nora')).not.toBeInTheDocument();
+  });
+
+  it('scopes initial load to recent-2-years, expands via HistoricalScopeBar, and handles FullHistoryExportModal both paths', async () => {
+    const olderBatch: Batch = {
+      id: 90,
+      comment: 'Lote 2022',
+      region_id: 1,
+      district_id: 10,
+      group_id: 100,
+      recognition_type: 'sct-go-solar',
+      created_at: '2022-05-10T10:00:00.000Z',
+      summary: {
+        version: 1,
+        member_count: 1,
+        pending_count: 0,
+        eligible_count: 1,
+        region_keys: ['1'],
+        district_keys: ['10'],
+        group_keys: ['100']
+      }
+    };
+    const olderMember: ScoutMember = {
+      identity: 'V-9000',
+      status: 'active',
+      batch_id: 90,
+      first_names: 'Histórico',
+      last_names: 'Scout',
+      birth_date: '2005-01-01',
+      member_type: 'young',
+      recognition_code: 'OLD-001'
+    };
+
+    const allBatches = [...mockBatches, olderBatch];
+    const allMembers = [...mockMembers, olderMember];
+    vi.mocked(batchApi.getAllBatches).mockResolvedValue(allBatches);
+    vi.mocked(batchApi.getMembersByBatchIds).mockImplementation(async (batchIds) => {
+      const idSet = new Set(batchIds);
+      return allMembers.filter((m) => m.batch_id !== undefined && idSet.has(m.batch_id));
+    });
+
+    render(
+      <MemoryRouter>
+        <SummaryView />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('V-1001')).toBeInTheDocument();
+    });
+
+    // Only 2026 batches loaded initially (not 2022 batch 90)
+    expect(batchApi.getMembersByBatchIds).toHaveBeenCalledWith([101, 102], 'test-user-id');
+    expect(batchApi.getAllMembers).not.toHaveBeenCalled();
+    expect(screen.queryByText('V-9000')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('+1 lotes históricos (~1 registros)');
+
+    // Clicking Exportar todo opens FullHistoryExportModal
+    fireEvent.click(screen.getByRole('button', { name: /Exportar todo/i }));
+    expect(screen.getByText('Exportar registros históricos')).toBeInTheDocument();
+
+    // Button 1 exports loaded rows without fetching older batch
+    const currentYear = new Date().getFullYear();
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: `Exportar ${currentYear - 1}–${currentYear} (4 registros)`
+      })
+    );
+    expect(excelExportModule.exportToExcel).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(excelExportModule.exportToExcel).mock.calls[0][0]).toHaveLength(4);
+
+    // Filtered export toast mentions active scope while older batches remain unloaded
+    fireEvent.change(screen.getByLabelText(/Búsqueda global/i), { target: { value: 'Ana María' } });
+    fireEvent.click(screen.getByRole('button', { name: /Exportar filtrados/i }));
+    expect(
+      screen.getByText(
+        new RegExp(`Se exportaron 1 registros \\(alcance ${currentYear - 1}–${currentYear}\\)`)
+      )
+    ).toBeInTheDocument();
+
+    // Wait for modal close animation to finish
+    await waitFor(() => {
+      expect(screen.queryByText('Exportar registros históricos')).not.toBeInTheDocument();
+    });
+
+    // Re-open Exportar todo modal and click Button 2 -> loads older batch and exports all 5 rows
+    fireEvent.click(screen.getByRole('button', { name: 'Exportar todo' }));
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Cargar y exportar todo el histórico (+1 lotes)'
+      })
+    );
+
+    await waitFor(() => {
+      expect(excelExportModule.exportToExcel).toHaveBeenCalledTimes(3);
+    });
+    expect(vi.mocked(excelExportModule.exportToExcel).mock.calls[2][0]).toHaveLength(5);
+    expect(batchApi.getMembersByBatchIds).toHaveBeenLastCalledWith([90], 'test-user-id');
   });
 });

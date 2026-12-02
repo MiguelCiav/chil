@@ -5,6 +5,7 @@ import {
   clearPersistentCacheForUid,
   registerCrossTabCacheListener
 } from '../../../lib/persistentCache';
+import { SCRAPER_STATUS_STORAGE_PREFIX } from '../../../lib/syncCooldown';
 import {
   AuthContextType,
   AuthUser,
@@ -18,8 +19,6 @@ import {
   resetPasswordEmail,
   onAuthStateChangedListener
 } from '../api';
-
-const SCRAPER_STATUS_STORAGE_PREFIX = 'chil_scraper_status_';
 
 // eslint-disable-next-line react-refresh/only-export-components
 export const AuthContext = createContext<AuthContextType | undefined>(undefined);

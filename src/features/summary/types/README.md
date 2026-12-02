@@ -5,7 +5,7 @@ Defines TypeScript interfaces for consolidated summary table rows (`SummaryRowDa
 
 ## Interface
 - `index.ts:SummaryRowData`: Interface representing a flattened member-batch recognition row (`id`, `issueDate`, `rawDate`, `batchId`, `batchCode`, `recognitionId`, `recognitionName`, `identity`, `firstName`, `lastName`, `fullName`, `unit`, `unitLabel`, `memberType`, `memberTypeLabel`, `status`, `statusLabel`, `exceptionalReason`, `recognitionCode`, `regionId`, `districtId`, `groupId`, `isNationalInstitutional`, `regionName`, `districtName`, `groupName`).
-- `index.ts:SummaryFilterState`: Legacy interface representing summary filter controls (`search`, `recognitionType`, `regionId`, `districtId`, `groupId`, `unit`, `memberType`, `status`, `datePeriod`, `startDate`, `endDate`); currently unused anywhere in `src/` (runtime filter state is typed via `SummaryFilterValues` in `../utils/summaryHelpers.ts`).
+- `index.ts:SummaryFilterState`: Legacy interface representing summary filter controls (`search`, `recognitionType`, `regionId`, `districtId`, `groupId`, `unit`, `memberType`, `status`, `datePeriod: DatePeriodFilter`, `startDate`, `endDate`); currently unused anywhere in `src/` (runtime filter state is typed via `SummaryFilterValues` in `../utils/summaryHelpers.ts`).
 
 ## Invariants
 - None.

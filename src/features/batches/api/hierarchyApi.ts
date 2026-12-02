@@ -1,4 +1,5 @@
 import hierarchyData from '../../../data/hierarchy.json';
+import type { HierarchyData } from '../../../types';
 import { Region, District, ScoutGroup } from '../types';
 
 function normalizeHierarchyItems<T extends { id: number; name: string }>(
@@ -27,14 +28,14 @@ const normalizedGroups: ScoutGroup[] = normalizeHierarchyItems(
   { id: 0, name: 'No aplica', district_id: 0 }
 );
 
-export async function getHierarchyData(): Promise<{
-  regions: Region[];
-  districts: District[];
-  groups: ScoutGroup[];
-}> {
+export function getBundledHierarchyData(): HierarchyData {
   return {
     regions: [...normalizedRegions],
     districts: [...normalizedDistricts],
     groups: [...normalizedGroups]
   };
+}
+
+export async function getHierarchyData(): Promise<HierarchyData> {
+  return getBundledHierarchyData();
 }

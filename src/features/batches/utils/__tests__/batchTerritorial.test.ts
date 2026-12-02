@@ -1,12 +1,21 @@
 import { describe, it, expect } from 'vitest';
 import {
+  buildLegacyBatchFallbackProjection,
   calculateBatchTerritorialBreakdown,
   consolidateMergedGroupTokens,
-  deriveBatchTerritorialProjection
+  deriveBatchSummary,
+  deriveBatchTerritorialProjection,
+  hydrateBatchProjectionFromSummary,
+  type TerritorialToken
 } from '../batchTerritorial';
-import type { Batch } from '../../../../types/batch';
+import { BATCH_SUMMARY_VERSION, type Batch } from '../../../../types/batch';
 import type { District, Region, ScoutGroup } from '../../../../types/hierarchy';
 import type { ScoutMember } from '../../../../types/member';
+import { deduplicateBatchMembers } from '../../api/membersCrud';
+import {
+  computeBackfillBatchSummary,
+  parseBackfillCliArgs
+} from '../../../../../scripts/backfill-batch-summaries.mjs';
 
 const mockRegions: Region[] = [
   { id: 1, name: 'Metropolitana' },
@@ -262,6 +271,222 @@ describe('batchTerritorial', () => {
 
       // Groups: Alfa (1), Beta (1) sorted 'es' locale alphabetically
       expect(breakdown.groups.map((g) => g.name)).toEqual(['Alfa', 'Beta']);
+    });
+  });
+
+  describe('deriveBatchSummary & hydrateBatchProjectionFromSummary parity', () => {
+    const stripTokenCount = (tokens: TerritorialToken[]) =>
+      tokens.map(({ kind, key, id, label }) => ({ kind, key, ...(id !== undefined ? { id } : {}), label }));
+
+    const hierarchyWithNoAplica = {
+      regions: [...mockRegions],
+      districts: [...mockDistricts, { id: 99, name: 'NO APLICA', region_id: 2 }],
+      groups: [...mockGroups, { id: 999, name: 'Especial', district_id: 99 }]
+    };
+
+    const parityCases: Array<{ name: string; batch: Batch; members: ScoutMember[] }> = [
+      { name: 'empty batch', batch: emptyBatch, members: [] },
+      {
+        name: 'allNoScout batch',
+        batch: emptyBatch,
+        members: [
+          makeMember({ unit: 'no_scout', status: 'active' }, 1),
+          makeMember({ unit: 'no_scout', status: 'pending' }, 2)
+        ]
+      },
+      {
+        name: 'mixed no_scout and grouped Scouts (Rule X)',
+        batch: emptyBatch,
+        members: [
+          makeMember({ group_id: 100, status: 'active' }, 1),
+          makeMember({ unit: 'no_scout', status: 'exceptional' }, 2)
+        ]
+      },
+      {
+        name: 'positive NO APLICA district normalization',
+        batch: emptyBatch,
+        members: [makeMember({ group_id: 999, status: 'active' }, 1)]
+      },
+      {
+        name: 'national institutional + regional mixed',
+        batch: emptyBatch,
+        members: [
+          makeMember({ unit: 'institucional', region_id: 0, district_id: 0, group_id: 0 }, 1),
+          makeMember({ group_id: 200, status: 'active' }, 2),
+          makeMember({ group_id: 100, status: 'pending' }, 3),
+          makeMember({ group_id: 200, status: 'exceptional' }, 4)
+        ]
+      }
+    ];
+
+    it.each(parityCases)('matches count-agnostic projection fields for $name', ({ batch, members }) => {
+      const direct = deriveBatchTerritorialProjection(members, batch, hierarchyWithNoAplica);
+      const summary = deriveBatchSummary(members, batch, hierarchyWithNoAplica);
+      expect(summary.version).toBe(BATCH_SUMMARY_VERSION);
+      expect(Object.values(summary).every((v) => v !== undefined)).toBe(true);
+
+      const hydrated = hydrateBatchProjectionFromSummary(summary, hierarchyWithNoAplica);
+      expect({
+        completenessStatus: hydrated.completenessStatus,
+        completenessLabel: hydrated.completenessLabel,
+        pendingCount: hydrated.pendingCount,
+        eligibleCount: hydrated.eligibleCount,
+        memberCount: hydrated.memberCount,
+        regionTokens: stripTokenCount(hydrated.regionTokens),
+        districtTokens: stripTokenCount(hydrated.districtTokens),
+        groupTokens: stripTokenCount(hydrated.groupTokens)
+      }).toEqual({
+        completenessStatus: direct.completenessStatus,
+        completenessLabel: direct.completenessLabel,
+        pendingCount: direct.pendingCount,
+        eligibleCount: direct.eligibleCount,
+        memberCount: direct.memberCount,
+        regionTokens: stripTokenCount(direct.regionTokens),
+        districtTokens: stripTokenCount(direct.districtTokens),
+        groupTokens: stripTokenCount(direct.groupTokens)
+      });
+    });
+  });
+
+  describe('buildLegacyBatchFallbackProjection', () => {
+    const hierarchyWithNoAplica = {
+      regions: [...mockRegions],
+      districts: [...mockDistricts, { id: 99, name: 'NO APLICA', region_id: 2 }],
+      groups: [...mockGroups, { id: 999, name: 'Especial', district_id: 99 }]
+    };
+
+    it('resolves upward group -> district/region and marks legacy row as unknown', () => {
+      const legacy = buildLegacyBatchFallbackProjection(
+        { ...emptyBatch, group_id: 100 },
+        hierarchyWithNoAplica
+      );
+      expect(legacy.hasSummary).toBe(false);
+      expect(legacy.memberCount).toBeNull();
+      expect(legacy.eligibleCount).toBeNull();
+      expect(legacy.completenessStatus).toBe('unknown');
+      expect(legacy.completenessLabel).toBe('Sin calcular');
+      expect(legacy.regionTokens.map((t) => t.key)).toEqual(['id:1']);
+      expect(legacy.districtTokens.map((t) => t.key)).toEqual(['id:10']);
+      expect(legacy.groupTokens.map((t) => t.key)).toEqual(['id:100']);
+    });
+
+    it('normalizes positive NO APLICA district to 0 while resolving parent region', () => {
+      const legacy = buildLegacyBatchFallbackProjection(
+        { ...emptyBatch, group_id: 999 },
+        hierarchyWithNoAplica
+      );
+      expect(legacy.regionTokens.map((t) => t.key)).toEqual(['id:2']);
+      expect(legacy.districtTokens.map((t) => t.key)).toEqual(['0']);
+      expect(legacy.groupTokens.map((t) => t.key)).toEqual(['id:999']);
+    });
+
+    it('maps unit_scope no_scout and national institutional accurately', () => {
+      const noScout = buildLegacyBatchFallbackProjection(
+        { ...emptyBatch, unit_scope: 'no_scout' },
+        hierarchyWithNoAplica
+      );
+      expect(noScout.regionTokens.map((t) => t.key)).toEqual(['0']);
+      expect(noScout.districtTokens.map((t) => t.key)).toEqual(['0']);
+      expect(noScout.groupTokens.map((t) => t.key)).toEqual(['no_scout']);
+
+      const national = buildLegacyBatchFallbackProjection(
+        { ...emptyBatch, unit_scope: 'institucional' },
+        hierarchyWithNoAplica
+      );
+      expect(national.regionTokens.map((t) => t.key)).toEqual(['nacional']);
+      expect(national.districtTokens.map((t) => t.key)).toEqual(['0']);
+      expect(national.groupTokens.map((t) => t.key)).toEqual(['0']);
+    });
+  });
+
+  describe('backfill-batch-summaries.mjs 1:1 parity with deriveBatchSummary', () => {
+    const hierarchyWithNoAplica = {
+      regions: [...mockRegions],
+      districts: [...mockDistricts, { id: 99, name: 'NO APLICA', region_id: 2 }],
+      groups: [...mockGroups, { id: 999, name: 'Especial', district_id: 99 }]
+    };
+
+    const cases: Array<{ name: string; batch: Batch; rawMembers: ScoutMember[]; expectedDeduped: number }> = [
+      {
+        name: 'empty batch',
+        batch: emptyBatch,
+        rawMembers: [],
+        expectedDeduped: 0
+      },
+      {
+        name: 'allNoScout batch',
+        batch: emptyBatch,
+        rawMembers: [
+          makeMember({ unit: 'no_scout', status: 'active' }, 1),
+          makeMember({ unit: 'no_scout', status: 'pending' }, 2)
+        ],
+        expectedDeduped: 0
+      },
+      {
+        name: 'mixed no_scout + scout members',
+        batch: emptyBatch,
+        rawMembers: [
+          makeMember({ unit: 'no_scout', status: 'active' }, 1),
+          makeMember({ group_id: 100, status: 'exceptional' }, 2),
+          makeMember({ group_id: 200, status: 'pending' }, 3)
+        ],
+        expectedDeduped: 0
+      },
+      {
+        name: 'positive NO APLICA district normalization',
+        batch: emptyBatch,
+        rawMembers: [makeMember({ group_id: 999, status: 'active' }, 1)],
+        expectedDeduped: 0
+      },
+      {
+        name: 'national institutional + regional tie-breaking',
+        batch: emptyBatch,
+        rawMembers: [
+          makeMember({ unit: 'institucional', region_id: 0, district_id: 0, group_id: 0 }, 1),
+          makeMember({ group_id: 200, status: 'active' }, 2),
+          makeMember({ group_id: 100, status: 'active' }, 3)
+        ],
+        expectedDeduped: 0
+      },
+      {
+        name: 'legacy duplicate member docs (coded overrides uncoded draft with same cedula)',
+        batch: emptyBatch,
+        rawMembers: [
+          makeMember({ identity: 'V-12345678', recognition_code: 'SOL-001', group_id: 100, status: 'active' }, 1),
+          makeMember({ identity: '12.345.678', recognition_code: '', group_id: 200, status: 'pending' }, 2),
+          makeMember({ identity: 'V-99999999', recognition_code: 'SOL-002', group_id: 200, status: 'exceptional' }, 3)
+        ],
+        expectedDeduped: 1
+      }
+    ];
+
+    it.each(cases)('produces identical BatchSummary for $name', ({ batch, rawMembers, expectedDeduped }) => {
+      const canonicalMembers = deduplicateBatchMembers(rawMembers);
+      const canonicalSummary = deriveBatchSummary(canonicalMembers, batch, hierarchyWithNoAplica);
+      const { summary, dedupedDuplicates } = computeBackfillBatchSummary(
+        rawMembers,
+        batch,
+        hierarchyWithNoAplica
+      );
+
+      expect(dedupedDuplicates).toBe(expectedDeduped);
+      expect(summary).toEqual(canonicalSummary);
+    });
+
+    it('enforces --uid unless explicit --all-users is passed and defaults to dry-run', () => {
+      expect(() => parseBackfillCliArgs([])).toThrow(/--uid/);
+      expect(parseBackfillCliArgs(['--uid', 'user-1'])).toEqual({
+        apply: false,
+        force: false,
+        allUsers: false,
+        uid: 'user-1'
+      });
+      expect(parseBackfillCliArgs(['--all-users', '--apply', '--force'])).toEqual({
+        apply: true,
+        force: true,
+        allUsers: true,
+        uid: ''
+      });
     });
   });
 });

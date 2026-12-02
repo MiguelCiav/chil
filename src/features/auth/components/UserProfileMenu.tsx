@@ -1,7 +1,8 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { LogOut, ChevronDown } from 'lucide-react';
+import { LogOut, ChevronDown, RefreshCw } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
+import { formatCooldownCountdown } from '../../../lib/syncCooldown';
 
 function getInitials(name?: string | null, email?: string | null): string {
   if (name?.trim()) {
@@ -19,9 +20,17 @@ function getInitials(name?: string | null, email?: string | null): string {
 
 export interface UserProfileMenuProps {
   isCollapsed?: boolean;
+  onSyncData?: () => void | Promise<void>;
+  isSyncing?: boolean;
+  syncCooldownMs?: number;
 }
 
-export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({ isCollapsed = false }) => {
+export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({
+  isCollapsed = false,
+  onSyncData,
+  isSyncing = false,
+  syncCooldownMs = 0
+}) => {
   const { user, logout } = useAuth();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
@@ -64,6 +73,14 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({ isCollapsed = 
   const initials = getInitials(user.displayName, user.email);
   const displayName = user.displayName ?? 'Usuario Scout';
   const email = user.email ?? '';
+  const isCooldownActive = syncCooldownMs > 0;
+  const isSyncDisabled = isSyncing || isCooldownActive;
+
+  const handleSyncClick = () => {
+    if (!onSyncData || isSyncDisabled) return;
+    setIsOpen(false);
+    void onSyncData();
+  };
 
   const handleLogout = async () => {
     setIsOpen(false);
@@ -136,6 +153,29 @@ export const UserProfileMenu: React.FC<UserProfileMenuProps> = ({ isCollapsed = 
 
           {/* Actions */}
           <div className="py-1">
+            {onSyncData && (
+              <button
+                type="button"
+                onClick={handleSyncClick}
+                disabled={isSyncDisabled}
+                className="w-full px-4 py-2.5 text-xs text-neutral hover:bg-gray-50 flex items-center justify-between gap-2 transition-colors font-semibold text-left disabled:opacity-50 disabled:cursor-not-allowed"
+                role="menuitem"
+              >
+                <span className="flex items-center gap-2.5">
+                  <RefreshCw
+                    className={`w-4 h-4 text-primary shrink-0 ${isSyncing ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{isSyncing ? 'Sincronizando...' : 'Sincronizar datos'}</span>
+                </span>
+                {!isSyncing && isCooldownActive && (
+                  <span className="text-[11px] font-mono text-neutral/75 whitespace-nowrap">
+                    Disponible en {formatCooldownCountdown(syncCooldownMs)}
+                  </span>
+                )}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={handleLogout}

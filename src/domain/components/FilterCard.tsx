@@ -1,7 +1,7 @@
 import React, { ReactNode, useId, useState } from 'react';
 import { ChevronDown, ChevronUp, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 import { Button, Card, CardBody, Field, SearchInput, Select } from '../../components';
-import { DATE_PERIOD_OPTIONS, DatePeriodFilter } from '../../utils/datePeriod';
+import { DATE_PERIOD_OPTIONS, DatePeriodFilter, DatePeriodOption } from '../../utils/datePeriod';
 import type { ActiveFilterBadge } from './filterBadges';
 
 export interface FilterCardProps {
@@ -12,6 +12,7 @@ export interface FilterCardProps {
   readonly searchAriaLabel: string;
   readonly children?: ReactNode;
   readonly period: DatePeriodFilter;
+  readonly periodOptions?: ReadonlyArray<DatePeriodOption>;
   readonly onPeriodChange: (period: DatePeriodFilter) => void;
   readonly periodSelectId: string;
   readonly customStartDate: string;
@@ -39,6 +40,7 @@ export const FilterCard: React.FC<FilterCardProps> = ({
   searchAriaLabel,
   children,
   period,
+  periodOptions = DATE_PERIOD_OPTIONS,
   onPeriodChange,
   periodSelectId,
   customStartDate,
@@ -155,7 +157,7 @@ export const FilterCard: React.FC<FilterCardProps> = ({
                 value={period}
                 onChange={e => onPeriodChange(e.target.value as DatePeriodFilter)}
               >
-                {DATE_PERIOD_OPTIONS.map(option => (
+                {periodOptions.map(option => (
                   <option key={option.value} value={option.value}>
                     {option.label}
                   </option>

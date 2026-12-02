@@ -1,6 +1,6 @@
 import { jsPDF } from 'jspdf';
 import JSZip from 'jszip';
-import { Batch, ScoutMember, Region, District, ScoutGroup, getUnitLabel } from '../../../types';
+import { Batch, ScoutMember, HierarchyData, getUnitLabel } from '../../../types';
 import { getHierarchyData } from '../../batches/api';
 import { getRecognitionTypeById } from '../api';
 import {
@@ -11,16 +11,12 @@ import {
   AVAILABLE_TEMPLATE_FIELDS
 } from '../types';
 
+export type { HierarchyData };
+
 export const CERTIFICATE_BG_IMAGE_ALIAS = 'cert_bg_image';
 export const SCOUTS_PLANAR_FONT_FILE = 'Scouts-GT-Planar-Bold.ttf';
 export const SCOUTS_PLANAR_FONT_NAME = 'Scouts GT Planar';
 export const SCOUTS_PLANAR_FONT_URL = '/fonts/Scouts-GT-Planar-Bold.ttf';
-
-export interface HierarchyData {
-  regions: Region[];
-  districts: District[];
-  groups: ScoutGroup[];
-}
 
 export interface BatchGenerationProgress {
   current: number;

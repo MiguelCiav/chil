@@ -39,6 +39,7 @@ export interface RecognitionType {
   created_at: string;
   user_id?: string;
   template?: CertificateTemplate;
+  template_updated_at?: string;
 }
 
 export interface TemplateFieldDefinition {

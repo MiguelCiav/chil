@@ -1,4 +1,5 @@
 import { ScoutUnit } from '../../../types';
+import type { DatePeriodFilter } from '../../../utils/datePeriod';
 
 export interface SummaryRowData {
   id: string; // member identity + batch id
@@ -38,7 +39,7 @@ export interface SummaryFilterState {
   unit?: string;
   memberType: 'all' | 'young' | 'adult';
   status: 'all' | 'active' | 'pending' | 'exceptional';
-  datePeriod: 'all' | 'this-year' | 'this-month' | 'last-30' | 'last-90' | 'custom';
+  datePeriod: DatePeriodFilter;
   startDate: string;
   endDate: string;
 }

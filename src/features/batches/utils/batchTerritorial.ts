@@ -1,4 +1,4 @@
-import type { Batch } from '../../../types/batch';
+import { BATCH_SUMMARY_VERSION, type Batch, type BatchSummary } from '../../../types/batch';
 import type { ScoutMember } from '../../../types/member';
 import {
   type HierarchyLookup,
@@ -12,10 +12,11 @@ export interface TerritorialToken {
   key: string;
   id?: number;
   label: string;
-  count: number;
+  count?: number;
 }
 
 export type CompletenessStatus = 'complete' | 'pending' | 'empty';
+export type BatchListCompletenessStatus = CompletenessStatus | 'unknown';
 
 export interface BatchTerritorialProjection {
   regionTokens: TerritorialToken[];
@@ -26,6 +27,18 @@ export interface BatchTerritorialProjection {
   pendingCount: number;
   eligibleCount: number;
   memberCount: number;
+}
+
+export interface LegacyBatchFallbackProjection {
+  hasSummary: false;
+  regionTokens: TerritorialToken[];
+  districtTokens: TerritorialToken[];
+  groupTokens: TerritorialToken[];
+  completenessStatus: 'unknown';
+  completenessLabel: 'Sin calcular';
+  pendingCount: 0;
+  eligibleCount: null;
+  memberCount: null;
 }
 
 export interface TerritorialBreakdownItem {
@@ -46,14 +59,21 @@ export interface BatchTerritorialBreakdown {
   totalMembers: number;
 }
 
-function createNoneToken(count = 0): TerritorialToken {
-  return {
-    kind: 'none',
-    key: '0',
-    id: 0,
-    label: 'No aplica',
-    count
-  };
+function createNoneToken(count?: number): TerritorialToken {
+  return count === undefined
+    ? {
+        kind: 'none',
+        key: '0',
+        id: 0,
+        label: 'No aplica'
+      }
+    : {
+        kind: 'none',
+        key: '0',
+        id: 0,
+        label: 'No aplica',
+        count
+      };
 }
 
 function finalizeColumnTokens(
@@ -62,11 +82,12 @@ function finalizeColumnTokens(
   fallbackCount: number
 ): TerritorialToken[] {
   const sortedIdTokens = Array.from(idMap.values()).sort((a, b) => {
-    if (b.count !== a.count) return b.count - a.count;
+    const countDiff = (b.count ?? 0) - (a.count ?? 0);
+    if (countDiff !== 0) return countDiff;
     return (a.id ?? 0) - (b.id ?? 0);
   });
 
-  const nonNoneSpecials = specialTokens.filter((t) => t.kind !== 'none' && t.count > 0);
+  const nonNoneSpecials = specialTokens.filter((t) => t.kind !== 'none' && (t.count ?? 0) > 0);
   const combinedNonNone = [...sortedIdTokens, ...nonNoneSpecials];
 
   if (combinedNonNone.length > 0) {
@@ -101,7 +122,7 @@ function incrementTerritorialIdToken(
   if (id <= 0) return;
   const existing = idMap.get(id);
   if (existing) {
-    existing.count += 1;
+    existing.count = (existing.count ?? 0) + 1;
     return;
   }
   const label = items.find((item) => item.id === id)?.name ?? `${fallbackPrefix} ${id}`;
@@ -112,6 +133,145 @@ function incrementTerritorialIdToken(
     label,
     count: 1
   });
+}
+
+function hydrateTokenFromKey(
+  key: string,
+  items: ReadonlyArray<{ id: number; name: string }>,
+  fallbackPrefix: string
+): TerritorialToken {
+  if (key === 'nacional') {
+    return { kind: 'national', key: 'nacional', label: 'Nacional' };
+  }
+  if (key === 'no_scout') {
+    return { kind: 'no_scout', key: 'no_scout', label: 'No scout' };
+  }
+  if (key.startsWith('id:')) {
+    const id = Number(key.slice(3));
+    if (Number.isFinite(id) && id > 0) {
+      const label = items.find((item) => item.id === id)?.name ?? `${fallbackPrefix} ${id}`;
+      return { kind: 'id', key: `id:${id}`, id, label };
+    }
+  }
+  return createNoneToken();
+}
+
+function hydrateColumnKeys(
+  keys: readonly string[],
+  items: ReadonlyArray<{ id: number; name: string }>,
+  fallbackPrefix: string
+): TerritorialToken[] {
+  if (!Array.isArray(keys) || keys.length === 0) {
+    return [createNoneToken()];
+  }
+  return keys.map((key) => hydrateTokenFromKey(key, items, fallbackPrefix));
+}
+
+export function deriveBatchSummary(
+  batchMembers: ScoutMember[],
+  batch: Batch | null | undefined,
+  hierarchy: HierarchyLookup = {}
+): BatchSummary {
+  const proj = deriveBatchTerritorialProjection(batchMembers, batch, hierarchy);
+  return {
+    version: BATCH_SUMMARY_VERSION,
+    member_count: proj.memberCount,
+    pending_count: proj.pendingCount,
+    eligible_count: proj.eligibleCount,
+    region_keys: proj.regionTokens.map((t) => t.key),
+    district_keys: proj.districtTokens.map((t) => t.key),
+    group_keys: proj.groupTokens.map((t) => t.key)
+  };
+}
+
+export function hydrateBatchProjectionFromSummary(
+  summary: BatchSummary,
+  hierarchy: HierarchyLookup = {}
+): BatchTerritorialProjection {
+  const regions = hierarchy.regions ?? [];
+  const districts = hierarchy.districts ?? [];
+  const groups = hierarchy.groups ?? [];
+  const { completenessStatus, completenessLabel } = resolveCompletenessSummary(
+    summary.member_count,
+    summary.pending_count
+  );
+
+  return {
+    regionTokens: hydrateColumnKeys(summary.region_keys, regions, 'Región'),
+    districtTokens: hydrateColumnKeys(summary.district_keys, districts, 'Distrito'),
+    groupTokens: hydrateColumnKeys(summary.group_keys, groups, 'Grupo'),
+    completenessStatus,
+    completenessLabel,
+    pendingCount: summary.pending_count,
+    eligibleCount: summary.eligible_count,
+    memberCount: summary.member_count
+  };
+}
+
+export function buildLegacyBatchFallbackProjection(
+  batch: Batch,
+  hierarchy: HierarchyLookup = {}
+): LegacyBatchFallbackProjection {
+  const regions = hierarchy.regions ?? [];
+  const districts = hierarchy.districts ?? [];
+  const groups = hierarchy.groups ?? [];
+
+  if (batch.unit_scope === 'no_scout' && batch.group_id === 0) {
+    return {
+      hasSummary: false,
+      regionTokens: [createNoneToken()],
+      districtTokens: [createNoneToken()],
+      groupTokens: [{ kind: 'no_scout', key: 'no_scout', label: 'No scout' }],
+      completenessStatus: 'unknown',
+      completenessLabel: 'Sin calcular',
+      pendingCount: 0,
+      eligibleCount: null,
+      memberCount: null
+    };
+  }
+
+  const syntheticMember: ScoutMember = {
+    identity: '',
+    first_names: '',
+    last_names: '',
+    birth_date: '',
+    member_type: 'young',
+    unit: batch.unit_scope === 'institucional' ? 'institucional' : 'tropa',
+    status: 'active',
+    region_id: batch.region_id,
+    district_id: batch.district_id,
+    group_id: batch.group_id
+  };
+
+  const resolved = resolveMemberHierarchy(syntheticMember, batch, hierarchy);
+
+  const regionTokens: TerritorialToken[] = resolved.isNationalInstitutional
+    ? [{ kind: 'national', key: 'nacional', label: 'Nacional' }]
+    : resolved.regionId > 0
+      ? [hydrateTokenFromKey(`id:${resolved.regionId}`, regions, 'Región')]
+      : [createNoneToken()];
+
+  const districtTokens: TerritorialToken[] =
+    resolved.districtId > 0
+      ? [hydrateTokenFromKey(`id:${resolved.districtId}`, districts, 'Distrito')]
+      : [createNoneToken()];
+
+  const groupTokens: TerritorialToken[] =
+    resolved.groupId > 0
+      ? [hydrateTokenFromKey(`id:${resolved.groupId}`, groups, 'Grupo')]
+      : [createNoneToken()];
+
+  return {
+    hasSummary: false,
+    regionTokens,
+    districtTokens,
+    groupTokens,
+    completenessStatus: 'unknown',
+    completenessLabel: 'Sin calcular',
+    pendingCount: 0,
+    eligibleCount: null,
+    memberCount: null
+  };
 }
 
 export function deriveBatchTerritorialProjection(
@@ -227,7 +387,7 @@ export function consolidateMergedGroupTokens(
     if (token.kind === 'id') {
       const existing = idTokenMap.get(token.key);
       if (existing) {
-        existing.count += token.count;
+        existing.count = (existing.count ?? 0) + (token.count ?? 0);
       } else {
         idTokenMap.set(token.key, { ...token });
       }

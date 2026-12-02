@@ -71,7 +71,24 @@ Este comando ejecuta [`scripts/seed-hierarchy.mjs`](../scripts/seed-hierarchy.mj
 
 ---
 
-## 4. Despliegue del Cambio
+## 4. Recálculo de Resúmenes tras Reasignaciones Estructurales (`backfill-batch-summaries`)
+
+Los documentos `batches/{id}` almacenan un mapa ligero y sin etiquetas (`summary` v1) con las claves territoriales (`region_keys`, `district_keys`, `group_keys`) derivadas al momento de guardar cada lote.
+
+- **Cambios de nombre únicamente**: No requieren backfill, porque `/lotes` hidrata las etiquetas en memoria desde `src/data/hierarchy.json`.
+- **Reasignaciones estructurales de padres** (p. ej., mover un grupo a otro distrito o un distrito a otra región): Ejecuta el backfill con `--force` por usuario (`--uid <uid>`) para recomputar `summary` y refrescar `updated_at` sin exceder la cuota diaria de Firebase Spark:
+
+```bash
+# 1. Previsualizar lecturas/escrituras estimadas (modo --dry-run por defecto)
+npm run backfill-batch-summaries -- --uid <UID_DEL_USUARIO> --force
+
+# 2. Aplicar las actualizaciones parciales en Firestore
+npm run backfill-batch-summaries -- --uid <UID_DEL_USUARIO> --force --apply
+```
+
+---
+
+## 5. Despliegue del Cambio
 
 Una vez actualizado [`src/data/hierarchy.json`](../src/data/hierarchy.json):
 1. Ejecuta la verificación local:

@@ -10,6 +10,7 @@ import { RecognitionType } from '../../../recognitions';
 vi.mock('../../../batches/api', () => ({
   getAllBatches: vi.fn(),
   getAllMembers: vi.fn(),
+  getMembersByBatchIds: vi.fn(),
   getHierarchyData: vi.fn(),
   getRecognitionBadgeStyle: vi.fn(() => ({
     bg: 'bg-primary/10',
@@ -114,6 +115,10 @@ describe('StatisticsDashboard Component', () => {
     vi.clearAllMocks();
     vi.mocked(batchApi.getAllBatches).mockResolvedValue(mockBatches);
     vi.mocked(batchApi.getAllMembers).mockResolvedValue(mockMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockImplementation(async (batchIds) => {
+      const idSet = new Set(batchIds);
+      return mockMembers.filter((m) => m.batch_id !== undefined && idSet.has(m.batch_id));
+    });
     vi.mocked(batchApi.getHierarchyData).mockResolvedValue({
       regions: mockRegions,
       districts: mockDistricts,
@@ -206,18 +211,22 @@ describe('StatisticsDashboard Component', () => {
     expect(screen.queryByText('Limpiar filtros')).not.toBeInTheDocument();
   });
 
-  it('triggers PDF export when clicking Exportar todo button in module header', async () => {
+  it('triggers PDF export when clicking Exportar PDF button in module header', async () => {
     render(<StatisticsDashboard />);
 
     await waitFor(() => {
       expect(screen.getByText('Estadísticas y Análisis')).toBeInTheDocument();
     });
 
-    const exportBtn = screen.getByRole('button', { name: 'Exportar todo' });
-    expect(exportBtn).toHaveTextContent('Exportar todo');
+    const exportBtn = screen.getByRole('button', { name: 'Exportar PDF' });
+    expect(exportBtn).toHaveTextContent('Exportar PDF');
     fireEvent.click(exportBtn);
 
     expect(statsPdfExport.exportStatisticsPdf).toHaveBeenCalledTimes(1);
+    expect(statsPdfExport.exportStatisticsPdf).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ periodLabel: expect.stringMatching(/Últimos 2 años/) })
+    );
   });
 
   it('renders error state and handles retry', async () => {
@@ -283,7 +292,7 @@ describe('StatisticsDashboard Component', () => {
     ];
 
     vi.mocked(batchApi.getAllBatches).mockResolvedValue(multiYearBatches);
-    vi.mocked(batchApi.getAllMembers).mockResolvedValue(multiYearMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValue(multiYearMembers);
 
     render(<StatisticsDashboard />);
 
@@ -322,7 +331,7 @@ describe('StatisticsDashboard Component', () => {
       }
     ];
 
-    vi.mocked(batchApi.getAllMembers).mockResolvedValue(membersWithPending);
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValue(membersWithPending);
 
     render(<StatisticsDashboard />);
 
@@ -346,6 +355,65 @@ describe('StatisticsDashboard Component', () => {
     const status = screen.getByRole('status', { name: 'Cargando estadísticas' });
     expect(status).toBeInTheDocument();
     expect(screen.queryByTestId('kpi-skeleton-grid')).not.toBeInTheDocument();
+  });
+
+  it('keeps FilterBar mounted during historical load errors and expands history via HistoricalScopeBar', async () => {
+    const olderBatch: Batch = {
+      id: 99,
+      comment: 'Lote 2022',
+      region_id: 1,
+      district_id: 10,
+      group_id: 100,
+      recognition_type: 'sct-wood-badge',
+      created_at: '2022-05-10T10:00:00.000Z',
+      summary: {
+        version: 1,
+        member_count: 1,
+        pending_count: 0,
+        eligible_count: 1,
+        region_keys: ['1'],
+        district_keys: ['10'],
+        group_keys: ['100']
+      }
+    };
+    const olderMember: ScoutMember = {
+      identity: 'V-9999',
+      first_names: 'Histórico',
+      last_names: 'Dirigente',
+      birth_date: '1980-01-01',
+      member_type: 'adult',
+      status: 'active',
+      batch_id: 99
+    };
+
+    vi.mocked(batchApi.getAllBatches).mockResolvedValue([...mockBatches, olderBatch]);
+    vi.mocked(batchApi.getMembersByBatchIds)
+      .mockResolvedValueOnce(mockMembers)
+      .mockRejectedValueOnce(new Error('Fallo histórico'))
+      .mockResolvedValueOnce([olderMember]);
+
+    render(<StatisticsDashboard />);
+
+    await waitFor(() => {
+      expect(screen.getByText('Estadísticas y Análisis')).toBeInTheDocument();
+    });
+
+    expect(screen.getByRole('status')).toHaveTextContent('+1 lotes históricos (~1 registros)');
+
+    // Click Cargar todo el histórico -> fails first, keeping FilterBar mounted and showing inline error
+    fireEvent.click(screen.getByRole('button', { name: /Cargar todo el histórico/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('Fallo histórico');
+    });
+    expect(screen.getByLabelText('Buscar en estadísticas')).toBeInTheDocument();
+
+    // Retry via HistoricalScopeBar -> succeeds and loads full history
+    fireEvent.click(screen.getByRole('button', { name: /Cargar todo el histórico/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByRole('status')).toHaveTextContent('Mostrando Todo el histórico (3 de 3 lotes)');
+    });
   });
 });
 

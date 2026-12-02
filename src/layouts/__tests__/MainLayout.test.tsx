@@ -1,11 +1,27 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import React, { useEffect } from 'react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import { MainLayout } from '../MainLayout';
+import * as navigationModule from '../../domain/components/navigation';
 import * as authFeature from '../../features/auth';
+import { recordManualSyncTimestamp } from '../../lib/syncCooldown';
 
 vi.mock('../../domain/components/navigation', () => ({
-  Sidebar: ({ isMobileOpen, onMobileClose }: { isMobileOpen?: boolean; onMobileClose?: () => void }) => (
+  runSelectiveDataSync: vi.fn(),
+  Sidebar: ({
+    isMobileOpen,
+    onMobileClose,
+    onSyncData,
+    isSyncing,
+    syncCooldownMs
+  }: {
+    isMobileOpen?: boolean;
+    onMobileClose?: () => void;
+    onSyncData?: () => void;
+    isSyncing?: boolean;
+    syncCooldownMs?: number;
+  }) => (
     <div data-testid="mock-sidebar">
       <span>Mock Sidebar</span>
       {isMobileOpen && (
@@ -13,6 +29,14 @@ vi.mock('../../domain/components/navigation', () => ({
           Close Mobile
         </button>
       )}
+      <button
+        type="button"
+        onClick={() => onSyncData?.()}
+        disabled={Boolean(isSyncing) || (syncCooldownMs ?? 0) > 0}
+        data-testid="mock-sync-trigger"
+      >
+        Trigger Sync ({syncCooldownMs ?? 0})
+      </button>
     </div>
   )
 }));
@@ -24,6 +48,7 @@ vi.mock('../../features/auth', () => ({
 describe('MainLayout', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
     vi.mocked(authFeature.useAuth).mockReturnValue({
       user: {
         uid: 'test-uid',
@@ -151,5 +176,90 @@ describe('MainLayout', () => {
     const appSkipLink = screen.getByRole('link', { name: /Saltar al contenido principal/i });
     expect(appSkipLink).toHaveAttribute('href', '#main-content');
     expect(screen.getByRole('main')).toHaveAttribute('id', 'main-content');
+  });
+
+  it('remounts read-only routes via syncEpoch and shows success toast on selective sync', async () => {
+    let mountCount = 0;
+    const MountCounter: React.FC = () => {
+      useEffect(() => {
+        mountCount += 1;
+      }, []);
+      return <div>Read-Only Route</div>;
+    };
+
+    vi.mocked(navigationModule.runSelectiveDataSync).mockImplementation(async (uid) => {
+      recordManualSyncTimestamp(uid);
+      return { totalBatches: 10, prunedBatchCount: 0 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/lotes']}>
+        <MainLayout>
+          <MountCounter />
+        </MainLayout>
+      </MemoryRouter>
+    );
+
+    expect(mountCount).toBe(1);
+    fireEvent.click(screen.getByTestId('mock-sync-trigger'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Datos sincronizados con el servidor')).toBeInTheDocument();
+    });
+    expect(navigationModule.runSelectiveDataSync).toHaveBeenCalledWith('test-uid');
+    expect(mountCount).toBe(2);
+    expect(screen.getByTestId('mock-sync-trigger')).toBeDisabled();
+  });
+
+  it('keeps editor routes (/lotes/nuevo and template designer) mounted without losing drafts during sync', async () => {
+    let mountCount = 0;
+    const EditorDraft: React.FC = () => {
+      useEffect(() => {
+        mountCount += 1;
+      }, []);
+      return <input aria-label="Borrador" defaultValue="Sin guardar" />;
+    };
+
+    vi.mocked(navigationModule.runSelectiveDataSync).mockImplementation(async (uid) => {
+      recordManualSyncTimestamp(uid);
+      return { totalBatches: 10, prunedBatchCount: 0 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/reconocimientos/sct-go-solar/plantilla']}>
+        <MainLayout>
+          <EditorDraft />
+        </MainLayout>
+      </MemoryRouter>
+    );
+
+    expect(mountCount).toBe(1);
+    fireEvent.click(screen.getByTestId('mock-sync-trigger'));
+
+    await waitFor(() => {
+      expect(screen.getByText('Datos sincronizados con el servidor')).toBeInTheDocument();
+    });
+    expect(mountCount).toBe(1);
+  });
+
+  it('shows error toast without starting cooldown when selective sync fails', async () => {
+    vi.mocked(navigationModule.runSelectiveDataSync).mockRejectedValueOnce(new Error('Network fail'));
+
+    render(
+      <MemoryRouter initialEntries={['/lotes']}>
+        <MainLayout>
+          <div>Content</div>
+        </MainLayout>
+      </MemoryRouter>
+    );
+
+    fireEvent.click(screen.getByTestId('mock-sync-trigger'));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('No se pudieron sincronizar los datos. Intenta de nuevo.')
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('mock-sync-trigger')).not.toBeDisabled();
   });
 });

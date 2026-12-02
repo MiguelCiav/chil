@@ -2,46 +2,70 @@ import {
   collection,
   doc,
   getDocs,
-  setDoc,
   query,
   where,
-  deleteDoc,
-  DocumentReference,
-  DocumentData,
   WriteBatch
 } from 'firebase/firestore';
 import { db, auth } from '../../../lib/firebase';
 import { createKeyedSessionCache } from '../../../lib/sessionCache';
 import {
-  deletePersistentEntry,
-  getPersistentEntry,
+  deletePersistentEntries,
+  getPersistentEntries,
+  LONG_CACHE_TTL_MS,
+  setPersistentEntries,
   setPersistentEntry
 } from '../../../lib/persistentCache';
-import { ScoutMember } from '../types';
+import type { ScoutMember } from '../types';
 import {
   isGenericIdentity,
   getMemberDocId,
   normalizeCedula
 } from '../utils/memberIdentity';
-import { commitChunkedBatches } from './batchesCrud';
+import { deriveBatchSummary } from '../utils/batchTerritorial';
+import { getBundledHierarchyData } from './hierarchyApi';
+import {
+  commitChunkedBatches,
+  getCachedBatchVersion,
+  patchBatchSummaryInCache,
+  resolveOrFetchBatchById
+} from './batchesStore';
 
 export { isGenericIdentity, getMemberDocId };
 
-const membersByUserCache = createKeyedSessionCache<string, ScoutMember[]>();
-const coldMembersByBatchCache = createKeyedSessionCache<number, ScoutMember[]>();
-const legacyDocIdByCanonicalKey = createKeyedSessionCache<string, string>();
+const MAX_FIRESTORE_IN_CLAUSE = 30;
+const CHUNK_QUERY_CONCURRENCY = 4;
 
-interface PersistedMembersSnapshot {
+interface CachedBatchMembersRecord {
+  members: ScoutMember[];
+  batchVersion?: string;
+}
+
+interface PersistedBatchMembersSnapshot {
   members: ScoutMember[];
   legacyDocIds: Record<string, string>;
+  batchVersion?: string;
 }
 
-function getMembersPersistentKey(uid: string): string {
-  return `members:${uid}`;
-}
+const membersByBatchCache = createKeyedSessionCache<number, CachedBatchMembersRecord>();
+const legacyDocIdByCanonicalKey = createKeyedSessionCache<string, string>();
+const inFlightByBatchId = new Map<number, Promise<ScoutMember[]>>();
 
 function getBatchMembersPersistentKey(uid: string, batchId: number): string {
   return `batch_members:${uid}:${batchId}`;
+}
+
+function resolveTargetUid(userId?: string): string {
+  return userId ?? auth.currentUser?.uid ?? '';
+}
+
+function isBatchMembersVersionFresh(
+  cachedVersion?: string,
+  expectedVersion?: string
+): boolean {
+  if (!expectedVersion) {
+    return true;
+  }
+  return cachedVersion === expectedVersion;
 }
 
 function serializeLegacyDocIdsForMembers(members: ScoutMember[]): Record<string, string> {
@@ -65,46 +89,29 @@ function restoreLegacyDocIds(legacyDocIds?: Record<string, string>): void {
   }
 }
 
-async function persistMembersSnapshot(
-  uid: string,
-  members: ScoutMember[],
-  notifyTabs = true
-): Promise<void> {
-  if (!uid) return;
-  await setPersistentEntry<PersistedMembersSnapshot>(
-    getMembersPersistentKey(uid),
-    uid,
-    {
-      members,
-      legacyDocIds: serializeLegacyDocIdsForMembers(members)
-    },
-    undefined,
-    notifyTabs
-  );
-}
-
-async function persistColdBatchMembersSnapshot(
+async function persistBatchMembersSnapshot(
   batchId: number,
   uid: string,
   members: ScoutMember[],
+  batchVersion?: string,
   notifyTabs = false
 ): Promise<void> {
   if (Number.isNaN(batchId) || !uid) return;
-  await setPersistentEntry<PersistedMembersSnapshot>(
+  await setPersistentEntry<PersistedBatchMembersSnapshot>(
     getBatchMembersPersistentKey(uid, batchId),
     uid,
     {
       members,
-      legacyDocIds: serializeLegacyDocIdsForMembers(members)
+      legacyDocIds: serializeLegacyDocIdsForMembers(members),
+      ...(batchVersion ? { batchVersion } : {})
     },
-    undefined,
+    LONG_CACHE_TTL_MS,
     notifyTabs
   );
 }
 
 interface FirestoreDocLike {
   id?: string;
-  ref?: DocumentReference<DocumentData>;
   data?: () => unknown;
 }
 
@@ -207,413 +214,6 @@ export function resolveActualFirestoreDocId(member: ScoutMember): string {
   return legacyDocIdByCanonicalKey.get(canonical) ?? canonical;
 }
 
-function deduplicateMembersByBatch(allRaw: ScoutMember[]): ScoutMember[] {
-  const byBatch = new Map<number, ScoutMember[]>();
-  for (const m of allRaw) {
-    const bId = m.batch_id ?? 0;
-    const batchGroup = byBatch.get(bId);
-    if (batchGroup) {
-      batchGroup.push(m);
-    } else {
-      byBatch.set(bId, [m]);
-    }
-  }
-
-  const result: ScoutMember[] = [];
-  for (const [, batchMembers] of byBatch.entries()) {
-    result.push(...deduplicateBatchMembers(batchMembers));
-  }
-  return result;
-}
-
-function mergeMembersIntoList(existing: ScoutMember[], incoming: ScoutMember[]): ScoutMember[] {
-  const incomingByDocId = new Map<string, ScoutMember>();
-  for (const member of incoming) {
-    incomingByDocId.set(getMemberDocId(member), member);
-  }
-
-  const merged: ScoutMember[] = [];
-  for (const member of existing) {
-    const docId = getMemberDocId(member);
-    if (!incomingByDocId.has(docId)) {
-      merged.push(member);
-    }
-  }
-  merged.push(...incoming);
-  return deduplicateMembersByBatch(merged);
-}
-
-async function removeDocIdsFromCache(docIds: Set<string>, userId?: string): Promise<void> {
-  if (docIds.size === 0) {
-    return;
-  }
-
-  const targetUserId = auth.currentUser?.uid ?? userId ?? '';
-  const persistedUids = new Set<string>();
-  const affectedBatchIds = new Set<number>();
-  for (const [uid, list] of membersByUserCache.entries()) {
-    const filtered = list.filter((m) => {
-      const keep = !docIds.has(getMemberDocId(m));
-      if (!keep && m.batch_id !== undefined && !Number.isNaN(m.batch_id)) {
-        affectedBatchIds.add(m.batch_id);
-      }
-      return keep;
-    });
-    if (filtered.length !== list.length) {
-      membersByUserCache.set(uid, filtered);
-      persistedUids.add(uid);
-    }
-  }
-
-  for (const [cachedBatchId, list] of coldMembersByBatchCache.entries()) {
-    const filtered = list.filter((m) => !docIds.has(getMemberDocId(m)));
-    if (filtered.length !== list.length) {
-      coldMembersByBatchCache.set(cachedBatchId, filtered);
-      affectedBatchIds.delete(cachedBatchId);
-      if (targetUserId && !membersByUserCache.has(targetUserId)) {
-        await persistColdBatchMembersSnapshot(cachedBatchId, targetUserId, filtered, true);
-      } else if (targetUserId) {
-        await deletePersistentEntry(
-          getBatchMembersPersistentKey(targetUserId, cachedBatchId),
-          targetUserId,
-          false
-        );
-      }
-    }
-  }
-
-  for (const batchId of affectedBatchIds) {
-    if (targetUserId) {
-      await deletePersistentEntry(
-        getBatchMembersPersistentKey(targetUserId, batchId),
-        targetUserId,
-        false
-      );
-    }
-  }
-
-  for (const uid of persistedUids) {
-    const updated = membersByUserCache.get(uid);
-    if (updated) {
-      await persistMembersSnapshot(uid, updated);
-    }
-  }
-
-  if (targetUserId && !persistedUids.has(targetUserId) && !membersByUserCache.has(targetUserId)) {
-    const persisted = await getPersistentEntry<PersistedMembersSnapshot>(
-      getMembersPersistentKey(targetUserId)
-    );
-    if (persisted && Array.isArray(persisted.members)) {
-      restoreLegacyDocIds(persisted.legacyDocIds);
-      const filtered = persisted.members.filter((m) => {
-        const keep = !docIds.has(getMemberDocId(m));
-        if (!keep && m.batch_id !== undefined && !Number.isNaN(m.batch_id)) {
-          affectedBatchIds.add(m.batch_id);
-        }
-        return keep;
-      });
-      if (filtered.length !== persisted.members.length) {
-        await persistMembersSnapshot(targetUserId, filtered);
-        for (const batchId of affectedBatchIds) {
-          await deletePersistentEntry(
-            getBatchMembersPersistentKey(targetUserId, batchId),
-            targetUserId,
-            false
-          );
-        }
-      }
-    }
-  }
-}
-
-export function seedBatchMembersCache(batchId: number, members: ScoutMember[]): void {
-  const numericBatchId = Number(batchId);
-  if (Number.isNaN(numericBatchId)) return;
-  coldMembersByBatchCache.set(numericBatchId, deduplicateBatchMembers(members));
-}
-
-export function getCachedMembersForBatch(batchId: number): ScoutMember[] | null {
-  const numericBatchId = Number(batchId);
-  const currentUid = auth.currentUser?.uid;
-  if (currentUid && membersByUserCache.has(currentUid)) {
-    const userMembers = membersByUserCache.get(currentUid) ?? [];
-    return deduplicateBatchMembers(userMembers.filter((m) => m.batch_id === numericBatchId));
-  }
-  if (coldMembersByBatchCache.has(numericBatchId)) {
-    return coldMembersByBatchCache.get(numericBatchId) ?? [];
-  }
-  return null;
-}
-
-export async function resolveCachedMembersForBatch(
-  batchId: number,
-  userId?: string
-): Promise<ScoutMember[] | null> {
-  const numericBatchId = Number(batchId);
-  if (Number.isNaN(numericBatchId)) return null;
-
-  const targetUid = auth.currentUser?.uid ?? userId ?? '';
-  if (targetUid) {
-    if (membersByUserCache.has(targetUid)) {
-      const userMembers = membersByUserCache.get(targetUid) ?? [];
-      return deduplicateBatchMembers(userMembers.filter((m) => m.batch_id === numericBatchId));
-    }
-
-    const inFlightUser = membersByUserCache.getInFlight(targetUid);
-    if (inFlightUser) {
-      const userMembers = await inFlightUser;
-      return deduplicateBatchMembers(userMembers.filter((m) => m.batch_id === numericBatchId));
-    }
-
-    const persistedUser = await getPersistentEntry<PersistedMembersSnapshot>(
-      getMembersPersistentKey(targetUid)
-    );
-    if (persistedUser && Array.isArray(persistedUser.members)) {
-      restoreLegacyDocIds(persistedUser.legacyDocIds);
-      membersByUserCache.set(targetUid, persistedUser.members);
-      return deduplicateBatchMembers(
-        persistedUser.members.filter((m) => m.batch_id === numericBatchId)
-      );
-    }
-  }
-
-  if (coldMembersByBatchCache.has(numericBatchId)) {
-    return coldMembersByBatchCache.get(numericBatchId) ?? [];
-  }
-
-  const inFlightCold = coldMembersByBatchCache.getInFlight(numericBatchId);
-  if (inFlightCold) {
-    return await inFlightCold;
-  }
-
-  if (targetUid) {
-    const persistedCold = await getPersistentEntry<PersistedMembersSnapshot>(
-      getBatchMembersPersistentKey(targetUid, numericBatchId)
-    );
-    if (persistedCold && Array.isArray(persistedCold.members)) {
-      restoreLegacyDocIds(persistedCold.legacyDocIds);
-      coldMembersByBatchCache.set(numericBatchId, persistedCold.members);
-      return persistedCold.members;
-    }
-  }
-
-  return null;
-}
-
-export async function upsertMembersInCache(members: ScoutMember[], userId?: string): Promise<void> {
-  if (!members || members.length === 0) {
-    return;
-  }
-
-  const targetUserId = userId ?? members[0]?.user_id ?? auth.currentUser?.uid ?? '';
-  const persistentScopeUid = auth.currentUser?.uid ?? targetUserId;
-  let updatedUserMembers: ScoutMember[] | null = null;
-  if (targetUserId && membersByUserCache.has(targetUserId)) {
-    const existing = membersByUserCache.get(targetUserId) ?? [];
-    updatedUserMembers = mergeMembersIntoList(existing, members);
-    membersByUserCache.set(targetUserId, updatedUserMembers);
-  }
-
-  const byBatch = new Map<number, ScoutMember[]>();
-  for (const member of members) {
-    if (member.batch_id !== undefined && !Number.isNaN(member.batch_id)) {
-      const list = byBatch.get(member.batch_id);
-      if (list) {
-        list.push(member);
-      } else {
-        byBatch.set(member.batch_id, [member]);
-      }
-    }
-  }
-
-  let persistedCold = false;
-  if (targetUserId && updatedUserMembers) {
-    await persistMembersSnapshot(targetUserId, updatedUserMembers);
-  } else if (targetUserId && !membersByUserCache.has(targetUserId)) {
-    const persisted = await getPersistentEntry<PersistedMembersSnapshot>(
-      getMembersPersistentKey(targetUserId)
-    );
-    if (persisted && Array.isArray(persisted.members)) {
-      restoreLegacyDocIds(persisted.legacyDocIds);
-      const merged = mergeMembersIntoList(persisted.members, members);
-      await persistMembersSnapshot(targetUserId, merged);
-      updatedUserMembers = merged;
-    }
-  }
-
-  for (const [batchId, batchIncoming] of byBatch.entries()) {
-    if (coldMembersByBatchCache.has(batchId)) {
-      const existing = coldMembersByBatchCache.get(batchId) ?? [];
-      const mergedCold = mergeMembersIntoList(existing, batchIncoming);
-      coldMembersByBatchCache.set(batchId, mergedCold);
-      if (updatedUserMembers && persistentScopeUid) {
-        await deletePersistentEntry(
-          getBatchMembersPersistentKey(persistentScopeUid, batchId),
-          persistentScopeUid,
-          false
-        );
-      } else if (persistentScopeUid) {
-        await persistColdBatchMembersSnapshot(batchId, persistentScopeUid, mergedCold, true);
-        persistedCold = true;
-      }
-    } else if (updatedUserMembers && persistentScopeUid) {
-      await deletePersistentEntry(
-        getBatchMembersPersistentKey(persistentScopeUid, batchId),
-        persistentScopeUid,
-        false
-      );
-    } else if (persistentScopeUid) {
-      const existingCold = await getPersistentEntry<PersistedMembersSnapshot>(
-        getBatchMembersPersistentKey(persistentScopeUid, batchId)
-      );
-      if (existingCold && Array.isArray(existingCold.members)) {
-        restoreLegacyDocIds(existingCold.legacyDocIds);
-        const mergedCold = mergeMembersIntoList(existingCold.members, batchIncoming);
-        coldMembersByBatchCache.set(batchId, mergedCold);
-        await persistColdBatchMembersSnapshot(
-          batchId,
-          persistentScopeUid,
-          mergedCold,
-          !persistedCold
-        );
-        persistedCold = true;
-      }
-    }
-  }
-}
-
-export async function removeMembersByBatchIdFromCache(
-  batchId: number,
-  userId?: string
-): Promise<void> {
-  coldMembersByBatchCache.delete(batchId);
-  const targetUserId = auth.currentUser?.uid ?? userId ?? '';
-  if (targetUserId) {
-    await deletePersistentEntry(getBatchMembersPersistentKey(targetUserId, batchId), targetUserId, false);
-  }
-
-  const persistedUids = new Set<string>();
-  for (const [uid, list] of membersByUserCache.entries()) {
-    const filtered = list.filter((m) => m.batch_id !== batchId);
-    if (filtered.length !== list.length) {
-      membersByUserCache.set(uid, filtered);
-      persistedUids.add(uid);
-    }
-  }
-
-  for (const uid of persistedUids) {
-    const updated = membersByUserCache.get(uid);
-    if (updated) {
-      await persistMembersSnapshot(uid, updated);
-    }
-  }
-
-  const listUid = userId ?? targetUserId;
-  if (listUid && !persistedUids.has(listUid) && !membersByUserCache.has(listUid)) {
-    const persisted = await getPersistentEntry<PersistedMembersSnapshot>(
-      getMembersPersistentKey(listUid)
-    );
-    if (persisted && Array.isArray(persisted.members)) {
-      restoreLegacyDocIds(persisted.legacyDocIds);
-      const filtered = persisted.members.filter((m) => m.batch_id !== batchId);
-      if (filtered.length !== persisted.members.length) {
-        await persistMembersSnapshot(listUid, filtered);
-      }
-    }
-  }
-}
-
-export async function createMember(member: ScoutMember, userId?: string): Promise<ScoutMember> {
-  const newMember = sanitizeMemberForSave(member, userId);
-  const docId = getMemberDocId(newMember);
-  await setDoc(doc(db, 'scout_members', docId), newMember);
-  await upsertMembersInCache([newMember], newMember.user_id ?? userId);
-  return newMember;
-}
-
-export async function updateMember(member: ScoutMember, userId?: string): Promise<ScoutMember> {
-  const updatedMember = sanitizeMemberForSave(member, userId);
-  const targetDocId = getMemberDocId(updatedMember);
-  await setDoc(doc(db, 'scout_members', targetDocId), updatedMember);
-  await upsertMembersInCache([updatedMember], updatedMember.user_id ?? userId);
-  return updatedMember;
-}
-
-export async function saveBatchMemberUpdates(
-  updates: MemberUpdateEntry[],
-  userId?: string,
-  chunkSize = 450
-): Promise<ScoutMember[]> {
-  if (!updates || updates.length === 0) {
-    return [];
-  }
-
-  const sanitizedMembers: ScoutMember[] = [];
-  const operations: ((batch: WriteBatch) => void)[] = [];
-  const removedCanonicalDocIds = new Set<string>();
-  const targetDocIds = new Set<string>();
-
-  for (const entry of updates) {
-    const sanitized = sanitizeMemberForSave(entry.next, userId);
-    const newDocId = getMemberDocId(sanitized);
-    sanitizedMembers.push(sanitized);
-    targetDocIds.add(newDocId);
-
-    const newDocRef = doc(db, 'scout_members', newDocId);
-    operations.push((batch) => batch.set(newDocRef, sanitized));
-
-    if (entry.previous) {
-      const prevCanonical = getMemberDocId(entry.previous);
-      const oldActualDocId = resolveActualFirestoreDocId(entry.previous);
-      if (oldActualDocId !== newDocId) {
-        const oldDocRef = doc(db, 'scout_members', oldActualDocId);
-        operations.push((batch) => batch.delete(oldDocRef));
-        legacyDocIdByCanonicalKey.delete(prevCanonical);
-      }
-      if (prevCanonical !== newDocId) {
-        removedCanonicalDocIds.add(prevCanonical);
-      }
-    }
-  }
-
-  // Never evict a doc ID that is also being written in the same update set
-  for (const kept of targetDocIds) {
-    removedCanonicalDocIds.delete(kept);
-  }
-
-  await commitChunkedBatches(operations, chunkSize);
-
-  const resolvedUserId = userId ?? sanitizedMembers[0]?.user_id;
-  await removeDocIdsFromCache(removedCanonicalDocIds, resolvedUserId);
-  await upsertMembersInCache(sanitizedMembers, resolvedUserId);
-  return sanitizedMembers;
-}
-
-export async function batchUpdateMembers(
-  members: ScoutMember[],
-  userId?: string,
-  chunkSize = 450
-): Promise<ScoutMember[]> {
-  if (!members || members.length === 0) {
-    return [];
-  }
-  return saveBatchMemberUpdates(
-    members.map((next) => ({ next })),
-    userId,
-    chunkSize
-  );
-}
-
-export const batchSaveMembers = batchUpdateMembers;
-
-export async function deleteBatchMember(member: ScoutMember): Promise<void> {
-  const canonicalDocId = getMemberDocId(member);
-  const actualDocId = resolveActualFirestoreDocId(member);
-  await deleteDoc(doc(db, 'scout_members', actualDocId));
-  legacyDocIdByCanonicalKey.delete(canonicalDocId);
-  await removeDocIdsFromCache(new Set([canonicalDocId]), member.user_id);
-}
-
 function filterUniqueDraftMembers(
   withoutCode: ScoutMember[],
   excludedIdentities: Set<string>
@@ -636,7 +236,7 @@ function filterUniqueDraftMembers(
   return drafts;
 }
 
-function deduplicateBatchMembers(batchMembers: ScoutMember[]): ScoutMember[] {
+export function deduplicateBatchMembers(batchMembers: ScoutMember[]): ScoutMember[] {
   const withCode = batchMembers.filter((m) => Boolean(m.recognition_code?.trim()));
   const withoutCode = batchMembers.filter((m) => !m.recognition_code?.trim());
 
@@ -650,7 +250,6 @@ function deduplicateBatchMembers(batchMembers: ScoutMember[]): ScoutMember[] {
 
   for (const m of withCode) {
     if (isGenericIdentity(m.identity)) {
-      // Preserve all generic-identity coded members without collapsing them
       finalized.push(m);
       continue;
     }
@@ -666,103 +265,524 @@ function deduplicateBatchMembers(batchMembers: ScoutMember[]): ScoutMember[] {
   return [...finalized, ...remainingDrafts];
 }
 
-export async function getMembersByBatchId(batchId: number): Promise<ScoutMember[]> {
-  const numericBatchId = Number(batchId);
-  const currentUid = auth.currentUser?.uid;
-  if (currentUid) {
-    if (membersByUserCache.has(currentUid)) {
-      const userMembers = membersByUserCache.get(currentUid) ?? [];
-      return deduplicateBatchMembers(userMembers.filter((m) => m.batch_id === numericBatchId));
-    }
-
-    const inFlightUserMembers = membersByUserCache.getInFlight(currentUid);
-    if (inFlightUserMembers) {
-      const userMembers = await inFlightUserMembers;
-      return deduplicateBatchMembers(userMembers.filter((m) => m.batch_id === numericBatchId));
-    }
-
-    const persisted = await getPersistentEntry<PersistedMembersSnapshot>(
-      getMembersPersistentKey(currentUid)
-    );
-    if (persisted && Array.isArray(persisted.members)) {
-      restoreLegacyDocIds(persisted.legacyDocIds);
-      membersByUserCache.set(currentUid, persisted.members);
-      return deduplicateBatchMembers(
-        persisted.members.filter((m) => m.batch_id === numericBatchId)
-      );
-    }
+function mergeMembersForBatch(
+  existing: ScoutMember[],
+  incoming: ScoutMember[],
+  removedCanonicalDocIds: Set<string> = new Set()
+): ScoutMember[] {
+  const incomingByDocId = new Map<string, ScoutMember>();
+  for (const member of incoming) {
+    incomingByDocId.set(getMemberDocId(member), member);
   }
 
-  return coldMembersByBatchCache.getOrLoad(numericBatchId, async () => {
-    if (currentUid) {
-      const persistedCold = await getPersistentEntry<PersistedMembersSnapshot>(
-        getBatchMembersPersistentKey(currentUid, numericBatchId)
-      );
-      if (persistedCold && Array.isArray(persistedCold.members)) {
-        restoreLegacyDocIds(persistedCold.legacyDocIds);
-        return persistedCold.members;
-      }
+  const merged: ScoutMember[] = [];
+  for (const member of existing) {
+    const docId = getMemberDocId(member);
+    if (!removedCanonicalDocIds.has(docId) && !incomingByDocId.has(docId)) {
+      merged.push(member);
     }
-
-    const q = buildMembersQueryForBatch(numericBatchId);
-    const querySnapshot = await getDocs(q);
-
-    const rawDocs: FirestoreDocLike[] = [];
-    if (Array.isArray(querySnapshot?.docs)) {
-      rawDocs.push(...querySnapshot.docs);
-    } else if (typeof querySnapshot?.forEach === 'function') {
-      querySnapshot.forEach((docSnap) => rawDocs.push(docSnap));
-    }
-
-    const members = rawDocs.map((docSnapshot) => {
-      const rawData =
-        typeof docSnapshot.data === 'function' ? docSnapshot.data() : docSnapshot;
-      const member = rawData as ScoutMember;
-      recordLegacyDocIdIfNeeded(docSnapshot, member);
-      return member;
-    });
-
-    const deduped = deduplicateBatchMembers(members);
-    const readerUid = currentUid ?? deduped[0]?.user_id ?? '';
-    await persistColdBatchMembersSnapshot(numericBatchId, readerUid, deduped, false);
-    return deduped;
-  });
+  }
+  merged.push(...incoming);
+  return deduplicateBatchMembers(merged);
 }
 
-export async function getAllMembers(userId?: string): Promise<ScoutMember[]> {
-  const targetUserId = userId ?? auth.currentUser?.uid ?? '';
-  if (!targetUserId) {
+export async function seedBatchMembersCache(
+  batchId: number,
+  members: ScoutMember[],
+  userId?: string,
+  batchVersion?: string,
+  notifyTabs = false
+): Promise<void> {
+  const numericBatchId = Number(batchId);
+  if (Number.isNaN(numericBatchId)) return;
+  const deduped = deduplicateBatchMembers(members);
+  const resolvedVersion = batchVersion ?? getCachedBatchVersion(numericBatchId, userId);
+  membersByBatchCache.set(numericBatchId, {
+    members: deduped,
+    batchVersion: resolvedVersion
+  });
+  const targetUid = resolveTargetUid(userId ?? deduped[0]?.user_id);
+  if (targetUid) {
+    await persistBatchMembersSnapshot(
+      numericBatchId,
+      targetUid,
+      deduped,
+      resolvedVersion,
+      notifyTabs
+    );
+  }
+}
+
+export function getCachedMembersForBatch(batchId: number, userId?: string): ScoutMember[] | null {
+  const numericBatchId = Number(batchId);
+  if (Number.isNaN(numericBatchId)) return null;
+  const cached = membersByBatchCache.get(numericBatchId);
+  if (!cached) return null;
+  const expectedVersion = getCachedBatchVersion(numericBatchId, userId);
+  if (!isBatchMembersVersionFresh(cached.batchVersion, expectedVersion)) {
+    return null;
+  }
+  return cached.members;
+}
+
+export async function evictBatchMembersFromCache(
+  batchIds: number[],
+  userId?: string
+): Promise<void> {
+  if (batchIds.length === 0) return;
+  const targetUid = resolveTargetUid(userId);
+  const keysToDelete: string[] = [];
+  for (const rawId of batchIds) {
+    const id = Number(rawId);
+    if (Number.isNaN(id)) continue;
+    membersByBatchCache.delete(id);
+    if (targetUid) {
+      keysToDelete.push(getBatchMembersPersistentKey(targetUid, id));
+    }
+  }
+  if (keysToDelete.length > 0 && targetUid) {
+    await deletePersistentEntries(keysToDelete, targetUid, false);
+  }
+}
+
+function extractSnapshotDocs(
+  querySnapshot: Awaited<ReturnType<typeof getDocs>> | undefined
+): FirestoreDocLike[] {
+  const rawDocs: FirestoreDocLike[] = [];
+  if (Array.isArray(querySnapshot?.docs)) {
+    rawDocs.push(...querySnapshot.docs);
+  } else if (typeof querySnapshot?.forEach === 'function') {
+    querySnapshot.forEach((docSnap) => rawDocs.push(docSnap));
+  }
+  return rawDocs;
+}
+
+async function runWithConcurrencyLimit<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let nextIndex = 0;
+  const activeWorkers = Math.min(limit, items.length);
+  const runners = Array.from({ length: activeWorkers }, async () => {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      await worker(items[current]);
+    }
+  });
+  await Promise.all(runners);
+}
+
+export async function getMembersByBatchIds(
+  batchIds: number[],
+  userId?: string
+): Promise<ScoutMember[]> {
+  const uniqueBatchIds = Array.from(
+    new Set(batchIds.map((id) => Number(id)).filter((id) => Number.isFinite(id)))
+  );
+  if (uniqueBatchIds.length === 0) {
     return [];
   }
 
-  return membersByUserCache.getOrLoad(targetUserId, async () => {
-    const persisted = await getPersistentEntry<PersistedMembersSnapshot>(
-      getMembersPersistentKey(targetUserId)
-    );
-    if (persisted && Array.isArray(persisted.members)) {
-      restoreLegacyDocIds(persisted.legacyDocIds);
-      return persisted.members;
+  const targetUid = resolveTargetUid(userId);
+  const resolvedByBatch = new Map<number, ScoutMember[]>();
+  const awaitedInFlight = new Map<number, Promise<ScoutMember[]>>();
+  const ramMissIds: number[] = [];
+
+  for (const batchId of uniqueBatchIds) {
+    const expectedVersion = getCachedBatchVersion(batchId, targetUid);
+    const ramRecord = membersByBatchCache.get(batchId);
+    if (ramRecord && isBatchMembersVersionFresh(ramRecord.batchVersion, expectedVersion)) {
+      resolvedByBatch.set(batchId, ramRecord.members);
+      continue;
     }
 
-    const q = buildMembersQueryForUser(targetUserId);
-    const snap = await getDocs(q);
-    const snapDocs: FirestoreDocLike[] = [];
-    if (Array.isArray(snap?.docs)) {
-      snapDocs.push(...snap.docs);
-    } else if (typeof snap?.forEach === 'function') {
-      snap.forEach((docSnap) => snapDocs.push(docSnap));
+    const existingPromise = inFlightByBatchId.get(batchId);
+    if (existingPromise) {
+      awaitedInFlight.set(batchId, existingPromise);
+      continue;
     }
 
-    const allRaw = snapDocs.map((docSnapshot) => {
-      const member = (
-        typeof docSnapshot.data === 'function' ? docSnapshot.data() : docSnapshot
-      ) as ScoutMember;
-      recordLegacyDocIdIfNeeded(docSnapshot, member);
-      return member;
+    ramMissIds.push(batchId);
+  }
+
+  const missingBatchIds: number[] = [];
+  const resolvers = new Map<
+    number,
+    { resolve: (members: ScoutMember[]) => void; reject: (err: unknown) => void }
+  >();
+
+  // Register inFlight promises synchronously BEFORE awaiting IndexedDB so concurrent
+  // calls (e.g. React StrictMode double-effects) deduplicate across the async IDB window.
+  for (const batchId of ramMissIds) {
+    let resolveFn!: (members: ScoutMember[]) => void;
+    let rejectFn!: (err: unknown) => void;
+    const promise = new Promise<ScoutMember[]>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
     });
+    promise.catch(() => {});
+    resolvers.set(batchId, { resolve: resolveFn, reject: rejectFn });
+    inFlightByBatchId.set(batchId, promise);
+  }
 
-    const deduped = deduplicateMembersByBatch(allRaw);
-    await persistMembersSnapshot(targetUserId, deduped, false);
-    return deduped;
-  });
+  try {
+    if (ramMissIds.length > 0 && targetUid) {
+      const keys = ramMissIds.map((id) => getBatchMembersPersistentKey(targetUid, id));
+      const persistedMap = await getPersistentEntries<PersistedBatchMembersSnapshot>(keys);
+
+      for (const batchId of ramMissIds) {
+        const key = getBatchMembersPersistentKey(targetUid, batchId);
+        const persisted = persistedMap.get(key);
+        const expectedVersion = getCachedBatchVersion(batchId, targetUid);
+
+        if (
+          persisted &&
+          Array.isArray(persisted.members) &&
+          isBatchMembersVersionFresh(persisted.batchVersion, expectedVersion)
+        ) {
+          restoreLegacyDocIds(persisted.legacyDocIds);
+          membersByBatchCache.set(batchId, {
+            members: persisted.members,
+            batchVersion: persisted.batchVersion
+          });
+          resolvedByBatch.set(batchId, persisted.members);
+          resolvers.get(batchId)?.resolve(persisted.members);
+          resolvers.delete(batchId);
+          inFlightByBatchId.delete(batchId);
+        } else {
+          missingBatchIds.push(batchId);
+        }
+      }
+    } else {
+      missingBatchIds.push(...ramMissIds);
+    }
+
+    if (missingBatchIds.length > 0) {
+      const chunks: number[][] = [];
+      for (let i = 0; i < missingBatchIds.length; i += MAX_FIRESTORE_IN_CLAUSE) {
+        const chunk = missingBatchIds.slice(i, i + MAX_FIRESTORE_IN_CLAUSE);
+        if (chunk.length > 0) {
+          chunks.push(chunk);
+        }
+      }
+
+      await runWithConcurrencyLimit(chunks, CHUNK_QUERY_CONCURRENCY, async (chunk) => {
+        try {
+          const q =
+            chunk.length === 1
+              ? buildMembersQueryForBatch(chunk[0])
+              : buildMembersQueryForBatchChunk(chunk);
+          const querySnapshot = await getDocs(q);
+          const rawDocs = extractSnapshotDocs(querySnapshot);
+
+          const groupedByBatch = new Map<number, ScoutMember[]>();
+          for (const id of chunk) {
+            groupedByBatch.set(id, []);
+          }
+
+          for (const docSnapshot of rawDocs) {
+            const rawData =
+              typeof docSnapshot.data === 'function' ? docSnapshot.data() : docSnapshot;
+            const member = rawData as ScoutMember;
+            recordLegacyDocIdIfNeeded(docSnapshot, member);
+            const memberBatchId =
+              member.batch_id !== undefined && Number.isFinite(Number(member.batch_id))
+                ? Number(member.batch_id)
+                : chunk.length === 1
+                  ? chunk[0]
+                  : NaN;
+            if (!Number.isNaN(memberBatchId) && groupedByBatch.has(memberBatchId)) {
+              groupedByBatch.get(memberBatchId)!.push(member);
+            }
+          }
+
+          const persistEntries: Array<{
+            key: string;
+            uid: string;
+            value: PersistedBatchMembersSnapshot;
+          }> = [];
+
+          for (const id of chunk) {
+            const deduped = deduplicateBatchMembers(groupedByBatch.get(id) ?? []);
+            const batchVersion = getCachedBatchVersion(id, targetUid);
+            membersByBatchCache.set(id, { members: deduped, batchVersion });
+            resolvedByBatch.set(id, deduped);
+
+            const scopeUid = targetUid || deduped[0]?.user_id || '';
+            if (scopeUid) {
+              persistEntries.push({
+                key: getBatchMembersPersistentKey(scopeUid, id),
+                uid: scopeUid,
+                value: {
+                  members: deduped,
+                  legacyDocIds: serializeLegacyDocIdsForMembers(deduped),
+                  ...(batchVersion ? { batchVersion } : {})
+                }
+              });
+            }
+
+            resolvers.get(id)?.resolve(deduped);
+            resolvers.delete(id);
+            inFlightByBatchId.delete(id);
+          }
+
+          if (persistEntries.length > 0) {
+            await setPersistentEntries(persistEntries, LONG_CACHE_TTL_MS, false);
+          }
+        } catch (err) {
+          for (const id of chunk) {
+            resolvers.get(id)?.reject(err);
+            resolvers.delete(id);
+            inFlightByBatchId.delete(id);
+          }
+          throw err;
+        }
+      });
+    }
+  } catch (err) {
+    for (const [id, resolver] of resolvers.entries()) {
+      resolver.reject(err);
+      inFlightByBatchId.delete(id);
+    }
+    throw err;
+  }
+
+  if (awaitedInFlight.size > 0) {
+    await Promise.all(
+      Array.from(awaitedInFlight.entries()).map(async ([batchId, promise]) => {
+        const members = await promise;
+        resolvedByBatch.set(batchId, members);
+      })
+    );
+  }
+
+  const combined: ScoutMember[] = [];
+  for (const batchId of uniqueBatchIds) {
+    const members = resolvedByBatch.get(batchId);
+    if (members && members.length > 0) {
+      combined.push(...members);
+    }
+  }
+  return combined;
+}
+
+export async function getMembersByBatchId(
+  batchId: number,
+  userId?: string
+): Promise<ScoutMember[]> {
+  const numericBatchId = Number(batchId);
+  if (Number.isNaN(numericBatchId)) {
+    return [];
+  }
+  return getMembersByBatchIds([numericBatchId], userId);
+}
+
+export async function createMember(member: ScoutMember, userId?: string): Promise<ScoutMember> {
+  const newMember = sanitizeMemberForSave(member, userId);
+  const docId = getMemberDocId(newMember);
+  const resolvedUserId = newMember.user_id ?? userId;
+  const batchId =
+    newMember.batch_id !== undefined && Number.isFinite(Number(newMember.batch_id))
+      ? Number(newMember.batch_id)
+      : undefined;
+
+  const operations: ((batch: WriteBatch) => void)[] = [
+    (batchOp) => batchOp.set(doc(db, 'scout_members', docId), newMember)
+  ];
+
+  let nextMembers: ScoutMember[] | null = null;
+  let nextSummary: ReturnType<typeof deriveBatchSummary> | null = null;
+  const updatedAt = new Date().toISOString();
+
+  if (batchId !== undefined) {
+    const [existingMembers, parentBatch] = await Promise.all([
+      getMembersByBatchId(batchId, resolvedUserId),
+      resolveOrFetchBatchById(batchId, resolvedUserId)
+    ]);
+    nextMembers = mergeMembersForBatch(existingMembers, [newMember]);
+    nextSummary = deriveBatchSummary(nextMembers, parentBatch, getBundledHierarchyData());
+    const batchRef = doc(db, 'batches', String(batchId));
+    operations.push((batchOp) =>
+      batchOp.update(batchRef, { summary: nextSummary, updated_at: updatedAt })
+    );
+  }
+
+  try {
+    await commitChunkedBatches(operations, 450, { batchId });
+  } catch (err) {
+    if (batchId !== undefined) {
+      await evictBatchMembersFromCache([batchId], resolvedUserId);
+    }
+    throw err;
+  }
+
+  if (batchId !== undefined && nextMembers && nextSummary) {
+    await patchBatchSummaryInCache(batchId, nextSummary, updatedAt, resolvedUserId);
+    await seedBatchMembersCache(batchId, nextMembers, resolvedUserId, updatedAt, true);
+  }
+
+  return newMember;
+}
+
+export async function saveBatchMemberUpdates(
+  updates: MemberUpdateEntry[],
+  userId?: string,
+  chunkSize = 450
+): Promise<ScoutMember[]> {
+  if (!updates || updates.length === 0) {
+    return [];
+  }
+
+  const sanitizedMembers: ScoutMember[] = [];
+  const operations: ((batch: WriteBatch) => void)[] = [];
+  const removedCanonicalDocIds = new Set<string>();
+  const targetDocIds = new Set<string>();
+  const deletedLegacyKeys: string[] = [];
+  const distinctBatchIds = new Set<number>();
+
+  for (const entry of updates) {
+    const sanitized = sanitizeMemberForSave(entry.next, userId);
+    const newDocId = getMemberDocId(sanitized);
+    sanitizedMembers.push(sanitized);
+    targetDocIds.add(newDocId);
+
+    if (sanitized.batch_id !== undefined && Number.isFinite(Number(sanitized.batch_id))) {
+      distinctBatchIds.add(Number(sanitized.batch_id));
+    }
+
+    const newDocRef = doc(db, 'scout_members', newDocId);
+    operations.push((batch) => batch.set(newDocRef, sanitized));
+
+    if (entry.previous) {
+      const prevCanonical = getMemberDocId(entry.previous);
+      const oldActualDocId = resolveActualFirestoreDocId(entry.previous);
+      if (oldActualDocId !== newDocId) {
+        const oldDocRef = doc(db, 'scout_members', oldActualDocId);
+        operations.push((batch) => batch.delete(oldDocRef));
+        deletedLegacyKeys.push(prevCanonical);
+      }
+      if (prevCanonical !== newDocId) {
+        removedCanonicalDocIds.add(prevCanonical);
+      }
+    }
+  }
+
+  if (distinctBatchIds.size > 1) {
+    throw new Error('saveBatchMemberUpdates solo admite actualizaciones de un único lote a la vez');
+  }
+
+  for (const kept of targetDocIds) {
+    removedCanonicalDocIds.delete(kept);
+  }
+
+  const resolvedUserId = userId ?? sanitizedMembers[0]?.user_id;
+  const batchId = distinctBatchIds.size === 1 ? Array.from(distinctBatchIds)[0] : undefined;
+
+  let nextMembers: ScoutMember[] | null = null;
+  let nextSummary: ReturnType<typeof deriveBatchSummary> | null = null;
+  const updatedAt = new Date().toISOString();
+
+  if (batchId !== undefined) {
+    const [existingMembers, parentBatch] = await Promise.all([
+      getMembersByBatchId(batchId, resolvedUserId),
+      resolveOrFetchBatchById(batchId, resolvedUserId)
+    ]);
+    nextMembers = mergeMembersForBatch(existingMembers, sanitizedMembers, removedCanonicalDocIds);
+    nextSummary = deriveBatchSummary(nextMembers, parentBatch, getBundledHierarchyData());
+    const batchRef = doc(db, 'batches', String(batchId));
+    operations.push((batchOp) =>
+      batchOp.update(batchRef, { summary: nextSummary, updated_at: updatedAt })
+    );
+  }
+
+  try {
+    await commitChunkedBatches(operations, chunkSize, { batchId });
+  } catch (err) {
+    if (batchId !== undefined) {
+      await evictBatchMembersFromCache([batchId], resolvedUserId);
+    }
+    throw err;
+  }
+
+  for (const key of deletedLegacyKeys) {
+    legacyDocIdByCanonicalKey.delete(key);
+  }
+
+  if (batchId !== undefined && nextMembers && nextSummary) {
+    await patchBatchSummaryInCache(batchId, nextSummary, updatedAt, resolvedUserId);
+    await seedBatchMembersCache(batchId, nextMembers, resolvedUserId, updatedAt, true);
+  }
+
+  return sanitizedMembers;
+}
+
+export async function updateMember(member: ScoutMember, userId?: string): Promise<ScoutMember> {
+  const [saved] = await saveBatchMemberUpdates([{ next: member }], userId);
+  return saved;
+}
+
+export async function batchUpdateMembers(
+  members: ScoutMember[],
+  userId?: string,
+  chunkSize = 450
+): Promise<ScoutMember[]> {
+  if (!members || members.length === 0) {
+    return [];
+  }
+  return saveBatchMemberUpdates(
+    members.map((next) => ({ next })),
+    userId,
+    chunkSize
+  );
+}
+
+export const batchSaveMembers = batchUpdateMembers;
+
+export async function deleteBatchMember(member: ScoutMember, userId?: string): Promise<void> {
+  const canonicalDocId = getMemberDocId(member);
+  const actualDocId = resolveActualFirestoreDocId(member);
+  const resolvedUserId = userId ?? member.user_id;
+  const batchId =
+    member.batch_id !== undefined && Number.isFinite(Number(member.batch_id))
+      ? Number(member.batch_id)
+      : undefined;
+
+  const operations: ((batch: WriteBatch) => void)[] = [
+    (batchOp) => batchOp.delete(doc(db, 'scout_members', actualDocId))
+  ];
+
+  let nextMembers: ScoutMember[] | null = null;
+  let nextSummary: ReturnType<typeof deriveBatchSummary> | null = null;
+  const updatedAt = new Date().toISOString();
+
+  if (batchId !== undefined) {
+    const [existingMembers, parentBatch] = await Promise.all([
+      getMembersByBatchId(batchId, resolvedUserId),
+      resolveOrFetchBatchById(batchId, resolvedUserId)
+    ]);
+    nextMembers = existingMembers.filter((m) => getMemberDocId(m) !== canonicalDocId);
+    nextSummary = deriveBatchSummary(nextMembers, parentBatch, getBundledHierarchyData());
+    const batchRef = doc(db, 'batches', String(batchId));
+    operations.push((batchOp) =>
+      batchOp.update(batchRef, { summary: nextSummary, updated_at: updatedAt })
+    );
+  }
+
+  try {
+    await commitChunkedBatches(operations, 450, { batchId });
+  } catch (err) {
+    if (batchId !== undefined) {
+      await evictBatchMembersFromCache([batchId], resolvedUserId);
+    }
+    throw err;
+  }
+
+  legacyDocIdByCanonicalKey.delete(canonicalDocId);
+
+  if (batchId !== undefined && nextMembers && nextSummary) {
+    await patchBatchSummaryInCache(batchId, nextSummary, updatedAt, resolvedUserId);
+    await seedBatchMembersCache(batchId, nextMembers, resolvedUserId, updatedAt, true);
+  }
 }

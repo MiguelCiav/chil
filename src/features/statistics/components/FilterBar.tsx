@@ -8,6 +8,7 @@ import {
 import { StatisticsFilterState } from '../types';
 import { Region, District } from '../../../types';
 import { RecognitionType } from '../../recognitions';
+import { buildDatePeriodOptions } from '../../../utils/datePeriod';
 
 interface FilterBarProps {
   filters: StatisticsFilterState;
@@ -28,6 +29,8 @@ export const FilterBar: React.FC<FilterBarProps> = ({
   availableDistricts,
   recognitionTypes
 }) => {
+  const periodOptions = useMemo(() => buildDatePeriodOptions(), []);
+
   const activeFilterBadges = useMemo(() => {
     const badges = buildCommonFilterBadges({
       recognition: {
@@ -47,10 +50,11 @@ export const FilterBar: React.FC<FilterBarProps> = ({
       },
       period: {
         value: filters.period,
+        defaultValue: 'recent-2-years',
         startDate: filters.startDate,
         endDate: filters.endDate,
         onRemove: () => {
-          setFilter('period', 'all');
+          setFilter('period', 'recent-2-years');
           setFilter('startDate', '');
           setFilter('endDate', '');
         }
@@ -77,6 +81,7 @@ export const FilterBar: React.FC<FilterBarProps> = ({
       searchPlaceholder="Buscar por nombre, cédula, lote, reconocimiento, región, distrito, grupo..."
       searchAriaLabel="Buscar en estadísticas"
       period={filters.period}
+      periodOptions={periodOptions}
       onPeriodChange={val => setFilter('period', val)}
       periodSelectId="stats-filter-period"
       customStartDate={filters.startDate ?? ''}

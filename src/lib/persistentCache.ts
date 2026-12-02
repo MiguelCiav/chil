@@ -1,7 +1,9 @@
 export const PERSISTENT_CACHE_DB_NAME = 'chil_firestore_cache';
 export const PERSISTENT_CACHE_STORE_NAME = 'entries';
 export const PERSISTENT_CACHE_SCHEMA_VERSION = 1;
+export const PERSISTENT_RECORD_VERSION = 2;
 export const DEFAULT_PERSISTENT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export const LONG_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days for ETag-validated caches
 export const CROSS_TAB_SYNC_KEY = 'chil_cache_sync_ping';
 
 export interface PersistentRecord<T = unknown> {
@@ -15,14 +17,30 @@ export interface PersistentRecord<T = unknown> {
 
 export interface PersistentCacheAdapter {
   get: (key: string) => Promise<PersistentRecord | null>;
+  getMany: (keys: string[]) => Promise<Map<string, PersistentRecord>>;
   set: (record: PersistentRecord) => Promise<void>;
+  setMany: (records: PersistentRecord[]) => Promise<void>;
   delete: (key: string) => Promise<void>;
+  deleteMany: (keys: string[]) => Promise<void>;
   deleteByUid: (uid: string) => Promise<void>;
   clear: () => Promise<void>;
 }
 
 let customAdapter: PersistentCacheAdapter | null = null;
 let idbPromise: Promise<IDBDatabase | null> | null = null;
+let hasWarnedPersistentCacheFailure = false;
+
+function warnPersistentCacheFailureOnce(context: string, err?: unknown): void {
+  if (hasWarnedPersistentCacheFailure) {
+    return;
+  }
+  hasWarnedPersistentCacheFailure = true;
+  console.warn(`[persistentCache] IndexedDB unavailable or failed during ${context}; falling back to network.`, err);
+}
+
+export function resetPersistentCacheWarningForTests(): void {
+  hasWarnedPersistentCacheFailure = false;
+}
 
 function openIndexedDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') {
@@ -54,14 +72,17 @@ function openIndexedDb(): Promise<IDBDatabase | null> {
         resolve(db);
       };
       request.onerror = () => {
+        warnPersistentCacheFailureOnce('open', request.error);
         idbPromise = null;
         resolve(null);
       };
       request.onblocked = () => {
+        warnPersistentCacheFailureOnce('open (blocked)');
         idbPromise = null;
         resolve(null);
       };
-    } catch {
+    } catch (err) {
+      warnPersistentCacheFailureOnce('open', err);
       idbPromise = null;
       resolve(null);
     }
@@ -95,12 +116,53 @@ const indexedDbAdapter: PersistentCacheAdapter = {
           req.onsuccess = () => {
             resolve((req.result as PersistentRecord | undefined) ?? null);
           };
-          req.onerror = () => resolve(null);
-          tx.onerror = () => resolve(null);
+          req.onerror = () => {
+            warnPersistentCacheFailureOnce('get', req.error);
+            resolve(null);
+          };
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('get transaction', tx.error);
+            resolve(null);
+          };
           tx.onabort = () => resolve(null);
-        } catch {
+        } catch (err) {
+          warnPersistentCacheFailureOnce('get', err);
           resetIfSame();
           resolve(null);
+        }
+      });
+    });
+  },
+
+  getMany(keys: string[]): Promise<Map<string, PersistentRecord>> {
+    if (keys.length === 0) {
+      return Promise.resolve(new Map());
+    }
+    return withDb<Map<string, PersistentRecord>>(new Map(), (db, resetIfSame) => {
+      return new Promise((resolve) => {
+        const result = new Map<string, PersistentRecord>();
+        try {
+          const tx = db.transaction(PERSISTENT_CACHE_STORE_NAME, 'readonly');
+          const store = tx.objectStore(PERSISTENT_CACHE_STORE_NAME);
+          for (const key of keys) {
+            const req = store.get(key);
+            req.onsuccess = () => {
+              const rec = req.result as PersistentRecord | undefined;
+              if (rec) {
+                result.set(key, rec);
+              }
+            };
+          }
+          tx.oncomplete = () => resolve(result);
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('getMany transaction', tx.error);
+            resolve(new Map());
+          };
+          tx.onabort = () => resolve(new Map());
+        } catch (err) {
+          warnPersistentCacheFailureOnce('getMany', err);
+          resetIfSame();
+          resolve(new Map());
         }
       });
     });
@@ -113,9 +175,40 @@ const indexedDbAdapter: PersistentCacheAdapter = {
           const tx = db.transaction(PERSISTENT_CACHE_STORE_NAME, 'readwrite');
           tx.objectStore(PERSISTENT_CACHE_STORE_NAME).put(record);
           tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('set transaction', tx.error);
+            resolve();
+          };
           tx.onabort = () => resolve();
-        } catch {
+        } catch (err) {
+          warnPersistentCacheFailureOnce('set', err);
+          resetIfSame();
+          resolve();
+        }
+      });
+    });
+  },
+
+  setMany(records: PersistentRecord[]): Promise<void> {
+    if (records.length === 0) {
+      return Promise.resolve();
+    }
+    return withDb<void>(undefined, (db, resetIfSame) => {
+      return new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(PERSISTENT_CACHE_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(PERSISTENT_CACHE_STORE_NAME);
+          for (const record of records) {
+            store.put(record);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('setMany transaction', tx.error);
+            resolve();
+          };
+          tx.onabort = () => resolve();
+        } catch (err) {
+          warnPersistentCacheFailureOnce('setMany', err);
           resetIfSame();
           resolve();
         }
@@ -130,9 +223,40 @@ const indexedDbAdapter: PersistentCacheAdapter = {
           const tx = db.transaction(PERSISTENT_CACHE_STORE_NAME, 'readwrite');
           tx.objectStore(PERSISTENT_CACHE_STORE_NAME).delete(key);
           tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('delete transaction', tx.error);
+            resolve();
+          };
           tx.onabort = () => resolve();
-        } catch {
+        } catch (err) {
+          warnPersistentCacheFailureOnce('delete', err);
+          resetIfSame();
+          resolve();
+        }
+      });
+    });
+  },
+
+  deleteMany(keys: string[]): Promise<void> {
+    if (keys.length === 0) {
+      return Promise.resolve();
+    }
+    return withDb<void>(undefined, (db, resetIfSame) => {
+      return new Promise<void>((resolve) => {
+        try {
+          const tx = db.transaction(PERSISTENT_CACHE_STORE_NAME, 'readwrite');
+          const store = tx.objectStore(PERSISTENT_CACHE_STORE_NAME);
+          for (const key of keys) {
+            store.delete(key);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('deleteMany transaction', tx.error);
+            resolve();
+          };
+          tx.onabort = () => resolve();
+        } catch (err) {
+          warnPersistentCacheFailureOnce('deleteMany', err);
           resetIfSame();
           resolve();
         }
@@ -156,9 +280,13 @@ const indexedDbAdapter: PersistentCacheAdapter = {
             }
           };
           tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('deleteByUid transaction', tx.error);
+            resolve();
+          };
           tx.onabort = () => resolve();
-        } catch {
+        } catch (err) {
+          warnPersistentCacheFailureOnce('deleteByUid', err);
           resetIfSame();
           resolve();
         }
@@ -173,9 +301,13 @@ const indexedDbAdapter: PersistentCacheAdapter = {
           const tx = db.transaction(PERSISTENT_CACHE_STORE_NAME, 'readwrite');
           tx.objectStore(PERSISTENT_CACHE_STORE_NAME).clear();
           tx.oncomplete = () => resolve();
-          tx.onerror = () => resolve();
+          tx.onerror = () => {
+            warnPersistentCacheFailureOnce('clear transaction', tx.error);
+            resolve();
+          };
           tx.onabort = () => resolve();
-        } catch {
+        } catch (err) {
+          warnPersistentCacheFailureOnce('clear', err);
           resetIfSame();
           resolve();
         }
@@ -198,11 +330,31 @@ export function createInMemoryPersistentAdapter(): PersistentCacheAdapter {
     async get(key) {
       return map.get(key) ?? null;
     },
+    async getMany(keys) {
+      const result = new Map<string, PersistentRecord>();
+      for (const key of keys) {
+        const rec = map.get(key);
+        if (rec) {
+          result.set(key, rec);
+        }
+      }
+      return result;
+    },
     async set(record) {
       map.set(record.key, record);
     },
+    async setMany(records) {
+      for (const record of records) {
+        map.set(record.key, record);
+      }
+    },
     async delete(key) {
       map.delete(key);
+    },
+    async deleteMany(keys) {
+      for (const key of keys) {
+        map.delete(key);
+      }
     },
     async deleteByUid(uid) {
       for (const [k, rec] of map.entries()) {
@@ -280,13 +432,43 @@ export async function getPersistentEntry<T>(key: string): Promise<T | null> {
     if (!record) {
       return null;
     }
-    if (record.version !== PERSISTENT_CACHE_SCHEMA_VERSION || record.expiresAt <= Date.now()) {
+    if (record.version !== PERSISTENT_RECORD_VERSION || record.expiresAt <= Date.now()) {
       await getAdapter().delete(key);
       return null;
     }
     return record.value as T;
-  } catch {
+  } catch (err) {
+    warnPersistentCacheFailureOnce('getPersistentEntry', err);
     return null;
+  }
+}
+
+export async function getPersistentEntries<T>(keys: string[]): Promise<Map<string, T>> {
+  const result = new Map<string, T>();
+  if (keys.length === 0) {
+    return result;
+  }
+  try {
+    const uniqueKeys = Array.from(new Set(keys));
+    const records = await getAdapter().getMany(uniqueKeys);
+    const now = Date.now();
+    const expiredOrStaleKeys: string[] = [];
+
+    for (const [key, record] of records.entries()) {
+      if (record.version !== PERSISTENT_RECORD_VERSION || record.expiresAt <= now) {
+        expiredOrStaleKeys.push(key);
+      } else {
+        result.set(key, record.value as T);
+      }
+    }
+
+    if (expiredOrStaleKeys.length > 0) {
+      await getAdapter().deleteMany(expiredOrStaleKeys);
+    }
+    return result;
+  } catch (err) {
+    warnPersistentCacheFailureOnce('getPersistentEntries', err);
+    return result;
   }
 }
 
@@ -304,7 +486,7 @@ export async function setPersistentEntry<T>(
   const record: PersistentRecord<T> = {
     key,
     uid,
-    version: PERSISTENT_CACHE_SCHEMA_VERSION,
+    version: PERSISTENT_RECORD_VERSION,
     cachedAt: now,
     expiresAt: now + ttlMs,
     value
@@ -314,8 +496,39 @@ export async function setPersistentEntry<T>(
     if (notifyTabs) {
       notifyCrossTabCacheUpdate(uid);
     }
-  } catch {
-    // Degrade gracefully when storage is full or restricted
+  } catch (err) {
+    warnPersistentCacheFailureOnce('setPersistentEntry', err);
+  }
+}
+
+export async function setPersistentEntries<T>(
+  entries: ReadonlyArray<{ key: string; uid: string; value: T }>,
+  ttlMs: number = DEFAULT_PERSISTENT_TTL_MS,
+  notifyTabs = false
+): Promise<void> {
+  const validEntries = entries.filter((entry) => Boolean(entry.uid));
+  if (validEntries.length === 0) {
+    return;
+  }
+  const now = Date.now();
+  const records: PersistentRecord<T>[] = validEntries.map((entry) => ({
+    key: entry.key,
+    uid: entry.uid,
+    version: PERSISTENT_RECORD_VERSION,
+    cachedAt: now,
+    expiresAt: now + ttlMs,
+    value: entry.value
+  }));
+  try {
+    await getAdapter().setMany(records);
+    if (notifyTabs) {
+      const uids = new Set(validEntries.map((e) => e.uid));
+      for (const uid of uids) {
+        notifyCrossTabCacheUpdate(uid);
+      }
+    }
+  } catch (err) {
+    warnPersistentCacheFailureOnce('setPersistentEntries', err);
   }
 }
 
@@ -325,8 +538,26 @@ export async function deletePersistentEntry(key: string, uid = '', notifyTabs = 
     if (notifyTabs) {
       notifyCrossTabCacheUpdate(uid);
     }
-  } catch {
-    // Ignore storage errors
+  } catch (err) {
+    warnPersistentCacheFailureOnce('deletePersistentEntry', err);
+  }
+}
+
+export async function deletePersistentEntries(
+  keys: string[],
+  uid = '',
+  notifyTabs = false
+): Promise<void> {
+  if (keys.length === 0) {
+    return;
+  }
+  try {
+    await getAdapter().deleteMany(keys);
+    if (notifyTabs) {
+      notifyCrossTabCacheUpdate(uid);
+    }
+  } catch (err) {
+    warnPersistentCacheFailureOnce('deletePersistentEntries', err);
   }
 }
 
@@ -335,8 +566,8 @@ export async function clearPersistentCacheForUid(uid: string): Promise<void> {
   try {
     await getAdapter().deleteByUid(uid);
     notifyCrossTabCacheUpdate(uid);
-  } catch {
-    // Ignore storage errors
+  } catch (err) {
+    warnPersistentCacheFailureOnce('clearPersistentCacheForUid', err);
   }
 }
 
@@ -344,7 +575,7 @@ export async function clearAllPersistentCache(): Promise<void> {
   try {
     await getAdapter().clear();
     notifyCrossTabCacheUpdate('*');
-  } catch {
-    // Ignore storage errors
+  } catch (err) {
+    warnPersistentCacheFailureOnce('clearAllPersistentCache', err);
   }
 }

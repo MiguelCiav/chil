@@ -14,6 +14,7 @@ Provides CSV/Excel-compatible export utilities (`excelExport.ts`) for formatting
 - `excelExport.ts:formatSummaryRowForExport`: Maps missing/falsy string fields to `''`.
 - `excelExport.ts:escapeCsvField`: Returns `'""'` for `null`/`undefined`, stringifies primitives, `JSON.stringify`s other values, and wraps in double quotes escaping internal `"` as `""`.
 - `excelExport.ts:exportToExcel`: Defaults `filename` to `Resumen_Reconocimientos_${YYYY-MM-DD}.csv` (from `new Date().toISOString().split('T')[0]`), and appends `.csv` if trimmed filename does not end with `.csv` or `.xlsx` (case-insensitive).
+- `summaryHelpers.ts:INITIAL_SUMMARY_FILTER_VALUES`, `summaryHelpers.ts:hasActiveSummaryFilters`: Default `selectedDatePeriod` is `'recent-2-years'` (treated as the neutral baseline in `hasActiveSummaryFilters`).
 - `summaryHelpers.ts:formatBatchDate`: Returns `'Fecha no disponible'` on missing or invalid dates; otherwise formats using the `es-ES` locale (`day: '2-digit'`, `month: 'short'`, `year: 'numeric'`).
 - `summaryHelpers.ts:formatBatchCode`: Defaults missing or invalid `createdAt` years to `new Date().getFullYear()` and zero-pads `batchId` to 3 digits (`LT-YYYY-NNN`).
 - `summaryHelpers.ts:matchesSummarySearchTerm`: Case-insensitively matches 12 fields (`fullName`, `identity`, `batchCode`, `String(batchId)`, `recognitionName`, `recognitionCode`, `regionName`, `districtName`, `groupName`, `unitLabel`, `memberTypeLabel`, `statusLabel`) while excluding `exceptionalReason` and `issueDate`.

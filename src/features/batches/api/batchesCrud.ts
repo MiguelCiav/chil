@@ -2,212 +2,51 @@ import {
   collection,
   doc,
   getDocs,
-  getDoc,
   setDoc,
+  updateDoc,
   query,
   where,
-  writeBatch,
-  WriteBatch
+  WriteBatch,
+  type UpdateData
 } from 'firebase/firestore';
 import { db, auth } from '../../../lib/firebase';
-import { createKeyedSessionCache } from '../../../lib/sessionCache';
 import {
   deletePersistentEntry,
   getPersistentEntry,
   setPersistentEntry
 } from '../../../lib/persistentCache';
-import { Batch, BatchCodeMode, BatchCreationParams, ScoutMember } from '../types';
+import type { Batch, BatchCodeMode, BatchCreationParams, ScoutMember } from '../types';
 import { inferBatchCodeMode } from '../utils/codeGenerator';
 import { deduplicateMergedMembers } from '../utils/memberMerge';
+import { deriveBatchSummary } from '../utils/batchTerritorial';
+import { getBundledHierarchyData } from './hierarchyApi';
 import {
-  getMembersByBatchId,
+  batchesByUserCache,
+  commitChunkedBatches,
+  getBatchesPersistentKey,
+  removeBatchesFromCache,
+  resolveOrFetchBatchById,
+  sortBatchesDescending,
+  upsertBatchInCache
+} from './batchesStore';
+import {
+  evictBatchMembersFromCache,
   getMemberDocId,
+  getMembersByBatchId,
   sanitizeMemberForSave,
-  upsertMembersInCache,
-  removeMembersByBatchIdFromCache,
-  seedBatchMembersCache,
-  resolveCachedMembersForBatch,
-  resolveActualFirestoreDocId
+  seedBatchMembersCache
 } from './membersCrud';
 
-const batchesByUserCache = createKeyedSessionCache<string, Batch[]>();
-const coldBatchesByIdCache = createKeyedSessionCache<number, Batch | null>();
+export { commitChunkedBatches };
 
-interface PersistedColdBatchWrapper {
-  batch: Batch | null;
-}
+const cleanedRetiredMembersUids = new Set<string>();
 
-function getBatchesPersistentKey(uid: string): string {
-  return `batches:${uid}`;
-}
-
-function getColdBatchPersistentKey(uid: string, batchId: number): string {
-  return `batch:${uid}:${batchId}`;
-}
-
-function sortBatchesDescending(batches: Batch[]): Batch[] {
-  return [...batches].sort(
-    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
-  );
-}
-
-function findCachedBatchById(id: number): Batch | null | undefined {
-  for (const batches of batchesByUserCache.values()) {
-    const found = batches.find((b) => b.id === id);
-    if (found) {
-      return found;
-    }
-  }
-  if (coldBatchesByIdCache.has(id)) {
-    return coldBatchesByIdCache.get(id) ?? null;
-  }
-  return undefined;
-}
-
-async function resolveCachedBatchById(id: number, userId?: string): Promise<Batch | null | undefined> {
-  const ramHit = findCachedBatchById(id);
-  if (ramHit !== undefined) {
-    return ramHit;
-  }
-
-  const targetUid = auth.currentUser?.uid ?? userId ?? '';
-  if (targetUid) {
-    const inFlightBatches = batchesByUserCache.getInFlight(targetUid);
-    if (inFlightBatches) {
-      const list = await inFlightBatches;
-      const found = list.find((b) => b.id === id);
-      if (found) {
-        return found;
-      }
-    }
-
-    if (!batchesByUserCache.has(targetUid)) {
-      const persisted = await getPersistentEntry<Batch[]>(getBatchesPersistentKey(targetUid));
-      if (Array.isArray(persisted)) {
-        const sorted = sortBatchesDescending(persisted);
-        batchesByUserCache.set(targetUid, sorted);
-        const found = sorted.find((b) => b.id === id);
-        if (found) {
-          return found;
-        }
-      }
-    }
-  }
-
-  const inFlightCold = coldBatchesByIdCache.getInFlight(id);
-  if (inFlightCold) {
-    return await inFlightCold;
-  }
-
-  if (targetUid) {
-    const persistedCold = await getPersistentEntry<PersistedColdBatchWrapper>(
-      getColdBatchPersistentKey(targetUid, id)
-    );
-    if (persistedCold && 'batch' in persistedCold) {
-      coldBatchesByIdCache.set(id, persistedCold.batch);
-      return persistedCold.batch;
-    }
-  }
-
-  return undefined;
-}
-
-async function upsertBatchInCache(batch: Batch, userId?: string): Promise<void> {
-  coldBatchesByIdCache.set(batch.id, batch);
-
-  const targetUserId = batch.user_id ?? userId ?? auth.currentUser?.uid ?? '';
-  if (targetUserId && batchesByUserCache.has(targetUserId)) {
-    const existing = batchesByUserCache.get(targetUserId) ?? [];
-    const filtered = existing.filter((b) => b.id !== batch.id);
-    const next = sortBatchesDescending([batch, ...filtered]);
-    batchesByUserCache.set(targetUserId, next);
-    await setPersistentEntry(getBatchesPersistentKey(targetUserId), targetUserId, next);
-    await deletePersistentEntry(
-      getColdBatchPersistentKey(targetUserId, batch.id),
-      targetUserId,
-      false
-    );
+async function cleanupRetiredLegacyMembersKeyOnce(uid: string): Promise<void> {
+  if (!uid || cleanedRetiredMembersUids.has(uid)) {
     return;
   }
-
-  const persistedUids: string[] = [];
-  for (const [uid, list] of batchesByUserCache.entries()) {
-    if (list.some((b) => b.id === batch.id)) {
-      const updated = sortBatchesDescending(list.map((b) => (b.id === batch.id ? batch : b)));
-      batchesByUserCache.set(uid, updated);
-      persistedUids.push(uid);
-    }
-  }
-  for (const uid of persistedUids) {
-    const list = batchesByUserCache.get(uid);
-    if (list) {
-      await setPersistentEntry(getBatchesPersistentKey(uid), uid, list);
-      await deletePersistentEntry(getColdBatchPersistentKey(uid, batch.id), uid, false);
-    }
-  }
-
-  let updatedUserList = false;
-  if (targetUserId && persistedUids.length === 0 && !batchesByUserCache.has(targetUserId)) {
-    const persisted = await getPersistentEntry<Batch[]>(getBatchesPersistentKey(targetUserId));
-    if (Array.isArray(persisted)) {
-      const filtered = persisted.filter((b) => b.id !== batch.id);
-      const next = sortBatchesDescending([batch, ...filtered]);
-      await setPersistentEntry(getBatchesPersistentKey(targetUserId), targetUserId, next);
-      await deletePersistentEntry(
-        getColdBatchPersistentKey(targetUserId, batch.id),
-        targetUserId,
-        false
-      );
-      updatedUserList = true;
-    }
-  }
-
-  if (targetUserId && !updatedUserList && persistedUids.length === 0) {
-    await setPersistentEntry<PersistedColdBatchWrapper>(
-      getColdBatchPersistentKey(targetUserId, batch.id),
-      targetUserId,
-      { batch },
-      undefined,
-      true
-    );
-  }
-}
-
-async function removeBatchesFromCache(batchIds: number[], userId?: string): Promise<void> {
-  const idSet = new Set(batchIds);
-  const targetUserId = auth.currentUser?.uid ?? userId ?? '';
-  for (const id of batchIds) {
-    coldBatchesByIdCache.delete(id);
-    if (targetUserId) {
-      await deletePersistentEntry(getColdBatchPersistentKey(targetUserId, id), targetUserId, false);
-    }
-  }
-
-  const persistedUids = new Set<string>();
-  for (const [uid, list] of batchesByUserCache.entries()) {
-    const filtered = list.filter((b) => !idSet.has(b.id));
-    if (filtered.length !== list.length) {
-      batchesByUserCache.set(uid, filtered);
-      persistedUids.add(uid);
-    }
-  }
-
-  for (const uid of persistedUids) {
-    const list = batchesByUserCache.get(uid);
-    if (list) {
-      await setPersistentEntry(getBatchesPersistentKey(uid), uid, list);
-    }
-  }
-
-  if (targetUserId && !persistedUids.has(targetUserId) && !batchesByUserCache.has(targetUserId)) {
-    const persisted = await getPersistentEntry<Batch[]>(getBatchesPersistentKey(targetUserId));
-    if (Array.isArray(persisted)) {
-      const filtered = persisted.filter((b) => !idSet.has(b.id));
-      if (filtered.length !== persisted.length) {
-        await setPersistentEntry(getBatchesPersistentKey(targetUserId), targetUserId, filtered);
-      }
-    }
-  }
+  cleanedRetiredMembersUids.add(uid);
+  await deletePersistentEntry(`members:${uid}`, uid, false);
 }
 
 export function generateSecureBatchId(): number {
@@ -221,40 +60,28 @@ export function generateSecureBatchId(): number {
   return (Date.now() % RANGE) + MIN_BATCH_ID;
 }
 
-export async function commitChunkedBatches(
-  operations: ((batch: WriteBatch) => void)[],
-  chunkSize = 450
-): Promise<void> {
-  if (!operations || operations.length === 0) {
-    return;
-  }
-  const safeChunkSize = chunkSize > 0 ? chunkSize : 450;
-
-  async function commitNextChunk(startIndex: number): Promise<void> {
-    if (startIndex >= operations.length) {
-      return;
-    }
-    const batch = writeBatch(db);
-    const chunk = operations.slice(startIndex, startIndex + safeChunkSize);
-    chunk.forEach((op) => op(batch));
-    await batch.commit();
-    await commitNextChunk(startIndex + safeChunkSize);
-  }
-
-  await commitNextChunk(0);
-}
-
 export function buildBatchQueryForUser(userId: string) {
   return query(collection(db, 'batches'), where('user_id', '==', userId));
 }
 
-function buildBatchRecord(numericId: number, params: BatchCreationParams, userId?: string): Batch {
+function buildBatchRecord(
+  numericId: number,
+  params: BatchCreationParams,
+  userId?: string,
+  membersForSummary: ScoutMember[] = []
+): Batch {
   const targetUserId = params.user_id ?? userId ?? auth.currentUser?.uid ?? '';
-  const regionId = typeof params.region_id === 'number' && !Number.isNaN(params.region_id) ? params.region_id : 0;
-  const districtId = typeof params.district_id === 'number' && !Number.isNaN(params.district_id) ? params.district_id : 0;
-  const groupId = typeof params.group_id === 'number' && !Number.isNaN(params.group_id) ? params.group_id : 0;
+  const regionId =
+    typeof params.region_id === 'number' && !Number.isNaN(params.region_id) ? params.region_id : 0;
+  const districtId =
+    typeof params.district_id === 'number' && !Number.isNaN(params.district_id)
+      ? params.district_id
+      : 0;
+  const groupId =
+    typeof params.group_id === 'number' && !Number.isNaN(params.group_id) ? params.group_id : 0;
+  const nowIso = new Date().toISOString();
 
-  return {
+  const baseBatch: Batch = {
     id: numericId,
     comment: params.comment || '',
     region_id: regionId,
@@ -264,17 +91,25 @@ function buildBatchRecord(numericId: number, params: BatchCreationParams, userId
     recognition_type: params.recognition_type,
     recognition_duration: params.recognition_duration ?? '',
     ...(params.code_mode ? { code_mode: params.code_mode } : {}),
-    created_at: new Date().toISOString(),
+    created_at: nowIso,
+    updated_at: nowIso,
     ...(targetUserId ? { user_id: targetUserId } : {})
+  };
+
+  return {
+    ...baseBatch,
+    summary: deriveBatchSummary(membersForSummary, baseBatch, getBundledHierarchyData())
   };
 }
 
 export async function createBatch(params: BatchCreationParams, userId?: string): Promise<Batch> {
   const numericId = generateSecureBatchId();
-  const newBatch = buildBatchRecord(numericId, params, userId);
+  const newBatch = buildBatchRecord(numericId, params, userId, []);
+  const targetUserId = newBatch.user_id ?? userId;
 
   await setDoc(doc(db, 'batches', String(numericId)), newBatch);
-  await upsertBatchInCache(newBatch, newBatch.user_id ?? userId);
+  await upsertBatchInCache(newBatch, targetUserId);
+  await seedBatchMembersCache(numericId, [], targetUserId, newBatch.updated_at, false);
   return newBatch;
 }
 
@@ -285,8 +120,7 @@ export async function createBatchWithMembers(
   chunkSize = 450
 ): Promise<{ batch: Batch; members: ScoutMember[] }> {
   const numericId = generateSecureBatchId();
-  const newBatch = buildBatchRecord(numericId, params, userId);
-  const targetUserId = newBatch.user_id ?? userId ?? auth.currentUser?.uid ?? '';
+  const targetUserId = params.user_id ?? userId ?? auth.currentUser?.uid ?? '';
 
   const sanitizedMembers = members.map((member) =>
     sanitizeMemberForSave(
@@ -298,39 +132,55 @@ export async function createBatchWithMembers(
     )
   );
 
-  const operations: ((batchOp: WriteBatch) => void)[] = [];
-  const batchDocRef = doc(db, 'batches', String(numericId));
-  operations.push((batchOp) => batchOp.set(batchDocRef, newBatch));
+  const newBatch = buildBatchRecord(numericId, params, targetUserId, sanitizedMembers);
 
+  const operations: ((batchOp: WriteBatch) => void)[] = [];
   for (const sanitized of sanitizedMembers) {
     const memberRef = doc(db, 'scout_members', getMemberDocId(sanitized));
     operations.push((batchOp) => batchOp.set(memberRef, sanitized));
   }
+  // Place batches/{id} last so >450 op commits publish the batch only in the final chunk
+  const batchDocRef = doc(db, 'batches', String(numericId));
+  operations.push((batchOp) => batchOp.set(batchDocRef, newBatch));
 
-  await commitChunkedBatches(operations, chunkSize);
+  try {
+    await commitChunkedBatches(operations, chunkSize, { batchId: numericId });
+  } catch (err) {
+    await evictBatchMembersFromCache([numericId], targetUserId);
+    throw err;
+  }
 
-  seedBatchMembersCache(numericId, sanitizedMembers);
   await upsertBatchInCache(newBatch, targetUserId);
-  await upsertMembersInCache(sanitizedMembers, targetUserId);
+  await seedBatchMembersCache(numericId, sanitizedMembers, targetUserId, newBatch.updated_at, true);
 
   return { batch: newBatch, members: sanitizedMembers };
 }
 
-export async function updateBatch(id: number, params: BatchCreationParams, userId?: string): Promise<Batch> {
+export async function updateBatch(
+  id: number,
+  params: BatchCreationParams,
+  userId?: string
+): Promise<Batch> {
   const batchRef = doc(db, 'batches', String(id));
-  const resolved = await resolveCachedBatchById(id, userId ?? params.user_id);
-  let existingData = resolved === undefined ? null : resolved;
-  if (resolved === undefined) {
-    const docSnap = await getDoc(batchRef);
-    existingData = docSnap.exists() ? (docSnap.data() as Batch) : null;
-  }
-  const targetUserId = params.user_id ?? userId ?? existingData?.user_id ?? auth.currentUser?.uid ?? '';
-  const regionId = typeof params.region_id === 'number' && !Number.isNaN(params.region_id) ? params.region_id : (existingData?.region_id ?? 0);
-  const districtId = typeof params.district_id === 'number' && !Number.isNaN(params.district_id) ? params.district_id : (existingData?.district_id ?? 0);
-  const groupId = typeof params.group_id === 'number' && !Number.isNaN(params.group_id) ? params.group_id : (existingData?.group_id ?? 0);
+  const existingData = await resolveOrFetchBatchById(id, userId ?? params.user_id);
+  const targetUserId =
+    params.user_id ?? userId ?? existingData?.user_id ?? auth.currentUser?.uid ?? '';
+  const regionId =
+    typeof params.region_id === 'number' && !Number.isNaN(params.region_id)
+      ? params.region_id
+      : (existingData?.region_id ?? 0);
+  const districtId =
+    typeof params.district_id === 'number' && !Number.isNaN(params.district_id)
+      ? params.district_id
+      : (existingData?.district_id ?? 0);
+  const groupId =
+    typeof params.group_id === 'number' && !Number.isNaN(params.group_id)
+      ? params.group_id
+      : (existingData?.group_id ?? 0);
   const resolvedCodeMode = params.code_mode ?? existingData?.code_mode;
+  const updatedAt = new Date().toISOString();
 
-  const updatedBatch: Batch = {
+  const updatedBatchBase: Batch = {
     id,
     comment: params.comment ?? existingData?.comment ?? '',
     region_id: regionId,
@@ -340,56 +190,126 @@ export async function updateBatch(id: number, params: BatchCreationParams, userI
     recognition_type: params.recognition_type ?? existingData?.recognition_type,
     recognition_duration: params.recognition_duration ?? existingData?.recognition_duration ?? '',
     ...(resolvedCodeMode ? { code_mode: resolvedCodeMode } : {}),
-    created_at: existingData ? existingData.created_at : new Date().toISOString(),
+    created_at: existingData ? existingData.created_at : updatedAt,
+    updated_at: updatedAt,
     ...(targetUserId ? { user_id: targetUserId } : {})
   };
 
-  await setDoc(batchRef, updatedBatch);
-  await upsertBatchInCache(updatedBatch, targetUserId);
-  return updatedBatch;
+  const territoryChanged =
+    !existingData ||
+    regionId !== existingData.region_id ||
+    districtId !== existingData.district_id ||
+    groupId !== existingData.group_id;
+
+  let nextSummary = existingData?.summary;
+  if (territoryChanged && existingData) {
+    const batchMembers = await getMembersByBatchId(id, targetUserId);
+    nextSummary = deriveBatchSummary(batchMembers, updatedBatchBase, getBundledHierarchyData());
+  }
+
+  const updatePayload: UpdateData<Batch> = {
+    comment: updatedBatchBase.comment,
+    region_id: updatedBatchBase.region_id,
+    district_id: updatedBatchBase.district_id,
+    group_id: updatedBatchBase.group_id,
+    unit_scope: updatedBatchBase.unit_scope,
+    recognition_duration: updatedBatchBase.recognition_duration,
+    updated_at: updatedAt
+  };
+  if (updatedBatchBase.recognition_type !== undefined) {
+    updatePayload.recognition_type = updatedBatchBase.recognition_type;
+  }
+  if (resolvedCodeMode) {
+    updatePayload.code_mode = resolvedCodeMode;
+  }
+  if (targetUserId) {
+    updatePayload.user_id = targetUserId;
+  }
+  if (nextSummary) {
+    updatePayload.summary = nextSummary;
+  }
+
+  await updateDoc(batchRef, updatePayload);
+
+  const finalBatch: Batch = {
+    ...updatedBatchBase,
+    ...(nextSummary ? { summary: nextSummary } : {})
+  };
+  await upsertBatchInCache(finalBatch, targetUserId);
+  return finalBatch;
 }
 
 export async function deleteBatch(batchId: number, userId?: string): Promise<void> {
   const operations: ((batch: WriteBatch) => void)[] = [];
-  const cachedMembers = await resolveCachedMembersForBatch(batchId, userId);
 
-  if (cachedMembers !== null) {
-    const seenDocIds = new Set<string>();
-    for (const member of cachedMembers) {
-      const actualDocId = resolveActualFirestoreDocId(member);
-      if (!seenDocIds.has(actualDocId)) {
-        seenDocIds.add(actualDocId);
-        const memberRef = doc(db, 'scout_members', actualDocId);
-        operations.push((batchOp) => batchOp.delete(memberRef));
-      }
-    }
-  } else {
-    const membersQuery = query(collection(db, 'scout_members'), where('batch_id', '==', batchId));
-    const membersSnapshot = await getDocs(membersQuery);
+  // Query Firestore directly so rare destructive deletes cannot orphan members added on other devices
+  const membersQuery = query(collection(db, 'scout_members'), where('batch_id', '==', batchId));
+  const membersSnapshot = await getDocs(membersQuery);
 
-    if (Array.isArray(membersSnapshot?.docs)) {
-      membersSnapshot.docs.forEach((docSnapshot) => {
-        operations.push((batchOp) => batchOp.delete(docSnapshot.ref));
-      });
-    } else if (typeof membersSnapshot?.forEach === 'function') {
-      membersSnapshot.forEach((docSnapshot) => {
-        operations.push((batchOp) => batchOp.delete(docSnapshot.ref));
-      });
-    }
+  if (Array.isArray(membersSnapshot?.docs)) {
+    membersSnapshot.docs.forEach((docSnapshot) => {
+      operations.push((batchOp) => batchOp.delete(docSnapshot.ref));
+    });
+  } else if (typeof membersSnapshot?.forEach === 'function') {
+    membersSnapshot.forEach((docSnapshot) => {
+      operations.push((batchOp) => batchOp.delete(docSnapshot.ref));
+    });
   }
 
   const batchDocRef = doc(db, 'batches', String(batchId));
   operations.push((batchOp) => batchOp.delete(batchDocRef));
 
-  await commitChunkedBatches(operations);
+  await commitChunkedBatches(operations, 450, { batchId });
   await removeBatchesFromCache([batchId], userId);
-  await removeMembersByBatchIdFromCache(batchId, userId);
+  await evictBatchMembersFromCache([batchId], userId);
 }
 
-export async function getAllBatches(userId?: string): Promise<Batch[]> {
+export interface GetAllBatchesOptions {
+  forceRefresh?: boolean;
+}
+
+function extractBatchesFromSnapshot(
+  querySnapshot: Awaited<ReturnType<typeof getDocs>> | undefined
+): Batch[] {
+  const batches: Batch[] = [];
+  if (Array.isArray(querySnapshot?.docs)) {
+    querySnapshot.docs.forEach((docSnapshot) => {
+      batches.push(docSnapshot.data() as Batch);
+    });
+  } else if (typeof querySnapshot?.forEach === 'function') {
+    querySnapshot.forEach((docSnapshot) => {
+      batches.push(docSnapshot.data() as Batch);
+    });
+  }
+  return batches;
+}
+
+export async function getAllBatches(
+  userId?: string,
+  options?: GetAllBatchesOptions
+): Promise<Batch[]> {
   const targetUserId = userId ?? auth.currentUser?.uid ?? '';
   if (!targetUserId) {
     return [];
+  }
+
+  void cleanupRetiredLegacyMembersKeyOnce(targetUserId);
+
+  if (options?.forceRefresh) {
+    batchesByUserCache.delete(targetUserId);
+    return batchesByUserCache.getOrLoad(targetUserId, async () => {
+      const q = buildBatchQueryForUser(targetUserId);
+      const querySnapshot = await getDocs(q);
+      const sorted = sortBatchesDescending(extractBatchesFromSnapshot(querySnapshot));
+      await setPersistentEntry(
+        getBatchesPersistentKey(targetUserId),
+        targetUserId,
+        sorted,
+        undefined,
+        false
+      );
+      return sorted;
+    });
   }
 
   return batchesByUserCache.getOrLoad(targetUserId, async () => {
@@ -400,38 +320,20 @@ export async function getAllBatches(userId?: string): Promise<Batch[]> {
 
     const q = buildBatchQueryForUser(targetUserId);
     const querySnapshot = await getDocs(q);
-    const batches: Batch[] = [];
-    querySnapshot.forEach((docSnapshot) => {
-      batches.push(docSnapshot.data() as Batch);
-    });
-    const sorted = sortBatchesDescending(batches);
-    await setPersistentEntry(getBatchesPersistentKey(targetUserId), targetUserId, sorted, undefined, false);
+    const sorted = sortBatchesDescending(extractBatchesFromSnapshot(querySnapshot));
+    await setPersistentEntry(
+      getBatchesPersistentKey(targetUserId),
+      targetUserId,
+      sorted,
+      undefined,
+      false
+    );
     return sorted;
   });
 }
 
 export async function getBatchById(id: number): Promise<Batch | null> {
-  const resolved = await resolveCachedBatchById(id);
-  if (resolved !== undefined) {
-    return resolved;
-  }
-
-  return coldBatchesByIdCache.getOrLoad(id, async () => {
-    const docRef = doc(db, 'batches', String(id));
-    const docSnap = await getDoc(docRef);
-    const result = docSnap.exists() ? (docSnap.data() as Batch) : null;
-    const readerUid = auth.currentUser?.uid ?? result?.user_id ?? '';
-    if (readerUid) {
-      await setPersistentEntry<PersistedColdBatchWrapper>(
-        getColdBatchPersistentKey(readerUid, id),
-        readerUid,
-        { batch: result },
-        undefined,
-        false
-      );
-    }
-    return result;
-  });
+  return resolveOrFetchBatchById(id);
 }
 
 export interface MergeBatchesParams {
@@ -468,6 +370,7 @@ function buildMergedBatchRecord(
   const targetUserId =
     params.user_id ?? userId ?? first.user_id ?? auth.currentUser?.uid ?? '';
   const newNumericId = generateSecureBatchId();
+  const updatedAt = new Date().toISOString();
 
   const mergedBatch: Batch = {
     id: newNumericId,
@@ -480,6 +383,7 @@ function buildMergedBatchRecord(
     recognition_duration: allSameDuration ? first.recognition_duration : '',
     code_mode: mergedCodeMode,
     created_at: computeLatestBatchTimestamp(existingBatches),
+    updated_at: updatedAt,
     ...(targetUserId ? { user_id: targetUserId } : {})
   };
 
@@ -492,7 +396,6 @@ export async function mergeBatches(params: MergeBatchesParams, userId?: string):
     throw new Error('Se requieren al menos 2 lotes para fusionar');
   }
 
-  // Fetch all source batches
   const fetchedBatches = await Promise.all(uniqueBatchIds.map((id) => getBatchById(id)));
   const existingBatches = fetchedBatches.filter((b): b is Batch => b !== null);
 
@@ -500,10 +403,9 @@ export async function mergeBatches(params: MergeBatchesParams, userId?: string):
     throw new Error('No se encontraron suficientes lotes válidos para fusionar');
   }
 
-  // Fetch members for all source batches first so merged code_mode can be resolved accurately
   const membersByBatch = await Promise.all(
     existingBatches.map(async (b) => {
-      const members = await getMembersByBatchId(b.id);
+      const members = await getMembersByBatchId(b.id, userId ?? b.user_id);
       return { batch: b, members };
     })
   );
@@ -515,13 +417,13 @@ export async function mergeBatches(params: MergeBatchesParams, userId?: string):
     ? sourceModes[0]
     : 'manual';
 
-  const { mergedBatch, targetUserId } = buildMergedBatchRecord(
+  const { mergedBatch: mergedBatchBase, targetUserId } = buildMergedBatchRecord(
     existingBatches,
     params,
     mergedCodeMode,
     userId
   );
-  const newNumericId = mergedBatch.id;
+  const newNumericId = mergedBatchBase.id;
 
   const resolution = deduplicateMergedMembers(membersByBatch, {
     targetBatchId: newNumericId,
@@ -532,16 +434,22 @@ export async function mergeBatches(params: MergeBatchesParams, userId?: string):
     docId,
     member: sanitizeMemberForSave(member, targetUserId)
   }));
+  const survivingMembers = sanitizedEntries.map((entry) => entry.member);
   const survivingDocIds = new Set(sanitizedEntries.map((entry) => entry.docId));
 
-  const createOps: ((batch: WriteBatch) => void)[] = [];
-  const newBatchRef = doc(db, 'batches', String(newNumericId));
-  createOps.push((batchOp) => batchOp.set(newBatchRef, mergedBatch));
+  const mergedBatch: Batch = {
+    ...mergedBatchBase,
+    summary: deriveBatchSummary(survivingMembers, mergedBatchBase, getBundledHierarchyData())
+  };
 
+  const createOps: ((batch: WriteBatch) => void)[] = [];
   for (const { docId, member } of sanitizedEntries) {
     const memberRef = doc(db, 'scout_members', docId);
     createOps.push((batchOp) => batchOp.set(memberRef, member));
   }
+  // Place merged batch document in the final create chunk
+  const newBatchRef = doc(db, 'batches', String(newNumericId));
+  createOps.push((batchOp) => batchOp.set(newBatchRef, mergedBatch));
 
   const deleteOps: ((batch: WriteBatch) => void)[] = [];
   for (const oldDocId of resolution.allSourceDocIds) {
@@ -555,23 +463,30 @@ export async function mergeBatches(params: MergeBatchesParams, userId?: string):
     deleteOps.push((batchOp) => batchOp.delete(oldBatchRef));
   }
 
-  // Single atomic WriteBatch fast path when <= 450 ops; create-before-delete chunk barrier otherwise
-  if (createOps.length + deleteOps.length <= 450) {
-    await commitChunkedBatches([...createOps, ...deleteOps]);
-  } else {
-    await commitChunkedBatches(createOps);
-    await commitChunkedBatches(deleteOps);
+  try {
+    if (createOps.length + deleteOps.length <= 450) {
+      await commitChunkedBatches([...createOps, ...deleteOps], 450, { batchId: newNumericId });
+    } else {
+      await commitChunkedBatches(createOps, 450, { batchId: newNumericId });
+      await commitChunkedBatches(deleteOps, 450, { batchId: newNumericId });
+    }
+  } catch (err) {
+    const affectedIds = [newNumericId, ...existingBatches.map((b) => b.id)];
+    await evictBatchMembersFromCache(affectedIds, targetUserId);
+    throw err;
   }
 
   const sourceBatchIds = existingBatches.map((b) => b.id);
-  const survivingMembers = sanitizedEntries.map((entry) => entry.member);
-  seedBatchMembersCache(mergedBatch.id, survivingMembers);
   await removeBatchesFromCache(sourceBatchIds, targetUserId);
-  for (const sourceId of sourceBatchIds) {
-    await removeMembersByBatchIdFromCache(sourceId, targetUserId);
-  }
+  await evictBatchMembersFromCache(sourceBatchIds, targetUserId);
   await upsertBatchInCache(mergedBatch, targetUserId);
-  await upsertMembersInCache(survivingMembers, targetUserId);
+  await seedBatchMembersCache(
+    mergedBatch.id,
+    survivingMembers,
+    targetUserId,
+    mergedBatch.updated_at,
+    true
+  );
 
   return mergedBatch;
 }

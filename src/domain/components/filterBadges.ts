@@ -1,5 +1,5 @@
 import { District, Region, ScoutGroup } from '../../types/hierarchy';
-import { DATE_PERIOD_OPTIONS, DatePeriodFilter } from '../../utils/datePeriod';
+import { buildDatePeriodOptions, DatePeriodFilter } from '../../utils/datePeriod';
 
 export interface ActiveFilterBadge {
   readonly id: string;
@@ -31,6 +31,7 @@ export interface BuildCommonFilterBadgesParams {
   };
   period?: {
     value: DatePeriodFilter;
+    defaultValue?: DatePeriodFilter;
     startDate?: string;
     endDate?: string;
     onRemove: () => void;
@@ -101,11 +102,12 @@ export function buildCommonFilterBadges(
     });
   }
 
-  if (params.period && params.period.value !== 'all') {
+  const defaultPeriod = params.period?.defaultValue ?? 'all';
+  if (params.period && params.period.value !== defaultPeriod) {
     const periodLabel =
       params.period.value === 'custom'
         ? formatCustomPeriodValue(params.period.startDate, params.period.endDate)
-        : DATE_PERIOD_OPTIONS.find(o => o.value === params.period!.value)?.label ??
+        : buildDatePeriodOptions().find(o => o.value === params.period!.value)?.label ??
           params.period.value;
     badges.push({
       id: 'period',

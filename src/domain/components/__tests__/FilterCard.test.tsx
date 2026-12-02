@@ -2,6 +2,7 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi } from 'vitest';
 import { FilterCard } from '../FilterCard';
 import { buildCommonFilterBadges } from '../filterBadges';
+import { buildDatePeriodOptions } from '../../../utils/datePeriod';
 
 describe('FilterCard component', () => {
   it('starts collapsed and expands the filter panel on clicking Filtros toggle', () => {
@@ -151,5 +152,48 @@ describe('FilterCard component', () => {
       'Grupo Scout:No scout',
       'Período:2026-01-01 a 2026-01-31'
     ]);
+  });
+
+  it('supports custom periodOptions and custom defaultValue in buildCommonFilterBadges', () => {
+    const customOptions = buildDatePeriodOptions(new Date(2026, 5, 1));
+    render(
+      <FilterCard
+        searchValue=""
+        onSearchChange={vi.fn()}
+        searchPlaceholder="Buscar..."
+        searchAriaLabel="Buscar"
+        period="recent-2-years"
+        periodOptions={customOptions}
+        onPeriodChange={vi.fn()}
+        periodSelectId="p"
+        customStartDate=""
+        customEndDate=""
+        onCustomStartDateChange={vi.fn()}
+        onCustomEndDateChange={vi.fn()}
+        customStartId="s"
+        customEndId="e"
+        hasActiveFilters={false}
+        onResetFilters={vi.fn()}
+        defaultExpanded={true}
+      />
+    );
+
+    const periodSelect = screen.getByLabelText('Filtrar por período') as HTMLSelectElement;
+    expect(Array.from(periodSelect.options).map(o => o.value)).toContain('recent-2-years');
+    expect(periodSelect.value).toBe('recent-2-years');
+
+    // Neutral baseline 'recent-2-years' omits period badge
+    expect(
+      buildCommonFilterBadges({
+        period: { value: 'recent-2-years', defaultValue: 'recent-2-years', onRemove: vi.fn() }
+      })
+    ).toEqual([]);
+
+    // Selecting 'all' emits a period badge when defaultValue is 'recent-2-years'
+    expect(
+      buildCommonFilterBadges({
+        period: { value: 'all', defaultValue: 'recent-2-years', onRemove: vi.fn() }
+      }).map(b => `${b.label}:${b.value}`)
+    ).toEqual(['Período:Todo el histórico']);
   });
 });

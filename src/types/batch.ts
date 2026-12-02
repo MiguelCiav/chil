@@ -4,6 +4,18 @@ export type BatchUnitScope = 'mixed' | ScoutUnit;
 
 export type BatchCodeMode = 'auto' | 'manual';
 
+export const BATCH_SUMMARY_VERSION = 1 as const;
+
+export interface BatchSummary {
+  version: typeof BATCH_SUMMARY_VERSION;
+  member_count: number;
+  pending_count: number;
+  eligible_count: number;
+  region_keys: string[];
+  district_keys: string[];
+  group_keys: string[];
+}
+
 export interface Batch {
   id: number;
   comment?: string;
@@ -15,7 +27,9 @@ export interface Batch {
   recognition_duration?: string;
   code_mode?: BatchCodeMode;
   created_at: string;
+  updated_at?: string;
   user_id?: string;
+  summary?: BatchSummary;
 }
 
 export interface BatchCreationParams {

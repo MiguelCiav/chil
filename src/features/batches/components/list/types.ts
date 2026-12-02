@@ -3,25 +3,26 @@ import { Row, useReactTable } from '@tanstack/react-table';
 import { useNavigate } from 'react-router-dom';
 import { Batch } from '../../types';
 import type {
-  CompletenessStatus,
+  BatchListCompletenessStatus,
   TerritorialToken
 } from '../../utils/batchTerritorial';
 
 export interface BatchRowData {
   id: number;
   batch: Batch;
+  hasSummary: boolean;
   created_at: string;
   formattedDate: string;
   regionTokens: TerritorialToken[];
   districtTokens: TerritorialToken[];
   groupTokens: TerritorialToken[];
-  completenessStatus: CompletenessStatus;
+  completenessStatus: BatchListCompletenessStatus;
   completenessLabel: string;
   pendingCount: number;
-  eligibleCount: number;
+  eligibleCount: number | null;
   recognitionName: string;
   recognitionType: string;
-  memberCount: number;
+  memberCount: number | null;
 }
 
 export interface BatchActionsCellProps {

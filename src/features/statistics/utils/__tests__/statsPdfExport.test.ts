@@ -514,5 +514,17 @@ describe('statsPdfExport', () => {
       expect.any(Number)
     );
   });
+
+  it('prints explicit recent-2-years period label in PDF filter summary header', () => {
+    exportStatisticsPdf(mockStats, {
+      periodLabel: '2025–2026 (Últimos 2 años)'
+    });
+
+    expect(mockDocInstance.text).toHaveBeenCalledWith(
+      expect.stringContaining('2025–2026 (Últimos 2 años)'),
+      expect.any(Number),
+      expect.any(Number)
+    );
+  });
 });
 

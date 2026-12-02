@@ -14,8 +14,9 @@ import {
   purgeLegacyScraperStorage,
   ScraperSessionStatus,
 } from '../features/batches/api';
+import { SCRAPER_STATUS_STORAGE_PREFIX } from '../lib/syncCooldown';
 
-export const SCRAPER_STATUS_STORAGE_PREFIX = 'chil_scraper_status_';
+export { SCRAPER_STATUS_STORAGE_PREFIX };
 export const SCRAPER_STATUS_TTL_MS = 60 * 60 * 1000; // 60 minutes
 
 export interface ScraperSettingsContextValue {

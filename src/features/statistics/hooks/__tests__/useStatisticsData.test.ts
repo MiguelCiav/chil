@@ -1,6 +1,6 @@
 import { renderHook, waitFor, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { useStatisticsData } from '../useStatisticsData';
+import { determineTargetYears, initialFilterState, useStatisticsData } from '../useStatisticsData';
 import * as batchApi from '../../../batches/api';
 import * as recognitionApi from '../../../recognitions/api';
 import { Batch, ScoutMember, Region, District, ScoutGroup } from '../../../../types';
@@ -9,6 +9,7 @@ import { RecognitionType } from '../../../recognitions';
 vi.mock('../../../batches/api', () => ({
   getAllBatches: vi.fn(),
   getAllMembers: vi.fn(),
+  getMembersByBatchIds: vi.fn(),
   getHierarchyData: vi.fn(),
   getRecognitionBadgeStyle: vi.fn(() => ({
     bg: 'bg-primary/10',
@@ -109,6 +110,10 @@ describe('useStatisticsData hook', () => {
     vi.clearAllMocks();
     vi.mocked(batchApi.getAllBatches).mockResolvedValue(mockBatches);
     vi.mocked(batchApi.getAllMembers).mockResolvedValue(mockMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockImplementation(async (batchIds) => {
+      const idSet = new Set(batchIds);
+      return mockMembers.filter((m) => m.batch_id !== undefined && idSet.has(m.batch_id));
+    });
     vi.mocked(batchApi.getHierarchyData).mockResolvedValue({
       regions: mockRegions,
       districts: mockDistricts,
@@ -311,7 +316,7 @@ describe('useStatisticsData hook', () => {
     ];
 
     vi.mocked(batchApi.getAllBatches).mockResolvedValue(mixedBatches);
-    vi.mocked(batchApi.getAllMembers).mockResolvedValue(mixedMembers);
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValue(mixedMembers);
 
     const { result } = renderHook(() => useStatisticsData());
 
@@ -400,7 +405,7 @@ describe('useStatisticsData hook', () => {
     ];
 
     vi.mocked(batchApi.getAllBatches).mockResolvedValue(batchesWithStaleHeader);
-    vi.mocked(batchApi.getAllMembers).mockResolvedValue(membersWithOverrides);
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValue(membersWithOverrides);
 
     const { result } = renderHook(() => useStatisticsData());
     await waitFor(() => expect(result.current.loading).toBe(false));
@@ -454,7 +459,7 @@ describe('useStatisticsData hook', () => {
   });
 
   it('excludes pending members from all statistics datasets and YoY comparisons', async () => {
-    vi.mocked(batchApi.getAllMembers).mockResolvedValue([
+    vi.mocked(batchApi.getMembersByBatchIds).mockResolvedValue([
       ...mockMembers,
       {
         identity: 'V-9991',
@@ -490,5 +495,66 @@ describe('useStatisticsData hook', () => {
     expect(result.current.yoyComparison.demographics.total.current).toBe(2);
     expect(result.current.yoyComparison.demographics.total.previous).toBe(1);
     expect(result.current.yoyComparison.groups).toHaveLength(2);
+  });
+
+  it('defaults to recent-2-years, pins determineTargetYears, parses local custom startDate, and skips older batches', async () => {
+    const olderBatch: Batch = {
+      id: 3,
+      comment: 'Lote 2022',
+      region_id: 1,
+      district_id: 10,
+      group_id: 100,
+      recognition_type: 'sct-wood-badge',
+      created_at: '2022-04-10T10:00:00.000Z'
+    };
+    const olderMember: ScoutMember = {
+      identity: 'V-3001',
+      first_names: 'Viejo',
+      last_names: 'Scout',
+      birth_date: '2000-01-01',
+      member_type: 'adult',
+      status: 'active',
+      batch_id: 3
+    };
+    const allBatches = [...mockBatches, olderBatch];
+    const allMembers = [...mockMembers, olderMember];
+    vi.mocked(batchApi.getAllBatches).mockResolvedValue(allBatches);
+    vi.mocked(batchApi.getMembersByBatchIds).mockImplementation(async (ids) => {
+      const idSet = new Set(ids);
+      return allMembers.filter((m) => m.batch_id !== undefined && idSet.has(m.batch_id));
+    });
+
+    const { result } = renderHook(() => useStatisticsData());
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current.filters.period).toBe('recent-2-years');
+    expect(batchApi.getAllMembers).not.toHaveBeenCalled();
+    expect(batchApi.getMembersByBatchIds).toHaveBeenCalledWith([1, 2], 'test-user-123');
+    expect(result.current.unloadedOlderBatchCount).toBe(1);
+    expect(result.current.isFullHistoryLoaded).toBe(false);
+    expect(result.current.getFilterSummaryLabels().periodLabel).toMatch(/Últimos 2 años/);
+
+    // Custom endDate-only does not trigger loading older batches
+    act(() => {
+      result.current.setFilter('period', 'custom');
+      result.current.setFilter('endDate', '2026-06-30');
+    });
+    expect(batchApi.getMembersByBatchIds).toHaveBeenCalledTimes(1);
+
+    // determineTargetYears fixes UTC shift on '2025-01-01' and pins relative periods
+    const fixedNow = new Date(2026, 0, 10);
+    expect(
+      determineTargetYears([olderBatch], { ...initialFilterState, period: 'recent-2-years' }, fixedNow)
+    ).toEqual({ currentYear: 2026, previousYear: 2025 });
+    expect(
+      determineTargetYears(
+        [olderBatch],
+        { ...initialFilterState, period: 'custom', startDate: '2025-01-01' },
+        fixedNow
+      )
+    ).toEqual({ currentYear: 2025, previousYear: 2024 });
+    expect(
+      determineTargetYears([olderBatch], { ...initialFilterState, period: 'all' }, fixedNow)
+    ).toEqual({ currentYear: 2022, previousYear: 2021 });
   });
 });

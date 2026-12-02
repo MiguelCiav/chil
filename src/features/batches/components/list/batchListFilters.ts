@@ -1,4 +1,4 @@
-import type { CompletenessStatus, TerritorialToken } from '../../utils/batchTerritorial';
+import type { BatchListCompletenessStatus, TerritorialToken } from '../../utils/batchTerritorial';
 import { DatePeriodFilter, matchesDateRange } from '../../../../utils/datePeriod';
 import { BatchRowData } from './types';
 
@@ -10,7 +10,7 @@ export interface BatchListFilterValues {
   selectedRegion: string;
   selectedDistrict: string;
   selectedGroup: string;
-  selectedCompleteness: '' | CompletenessStatus;
+  selectedCompleteness: '' | BatchListCompletenessStatus;
   selectedDatePeriod: DatePeriodFilter;
   customStartDate: string;
   customEndDate: string;
@@ -82,7 +82,7 @@ export function matchesGroupFilter(tokens: TerritorialToken[], filterValue: stri
 }
 
 export function matchesCompletenessFilter(
-  status: CompletenessStatus,
+  status: BatchListCompletenessStatus,
   filterValue: string
 ): boolean {
   if (!filterValue) return true;

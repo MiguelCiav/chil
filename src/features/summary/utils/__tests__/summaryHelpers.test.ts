@@ -114,7 +114,9 @@ describe('summaryHelpers', () => {
       })
     ).toEqual([oldRow]);
 
+    expect(INITIAL_SUMMARY_FILTER_VALUES.selectedDatePeriod).toBe('recent-2-years');
     expect(hasActiveSummaryFilters(INITIAL_SUMMARY_FILTER_VALUES)).toBe(false);
+    expect(hasActiveSummaryFilters({ ...INITIAL_SUMMARY_FILTER_VALUES, selectedDatePeriod: 'all' })).toBe(true);
     expect(hasActiveSummaryFilters({ ...INITIAL_SUMMARY_FILTER_VALUES, selectedUnit: 'manada' })).toBe(true);
   });
 });

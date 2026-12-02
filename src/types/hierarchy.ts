@@ -17,3 +17,9 @@ export interface ScoutGroup {
   district_id: number;
   uuid?: string;
 }
+
+export interface HierarchyData {
+  regions: Region[];
+  districts: District[];
+  groups: ScoutGroup[];
+}

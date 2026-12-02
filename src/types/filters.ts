@@ -1,2 +1,4 @@
-export type DatePeriod = 'all' | 'this-year' | 'this-month' | 'last-30' | 'last-90' | 'custom';
+import type { DatePeriodFilter } from '../utils/datePeriod';
+
+export type DatePeriod = DatePeriodFilter;
 export type MemberTypeFilter = 'all' | 'young' | 'adult';

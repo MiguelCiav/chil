@@ -11,6 +11,7 @@ vi.mock('../../api', async (importOriginal) => {
   return {
     ...actual,
     getBatchById: vi.fn(),
+    updateBatch: vi.fn(),
     getMembersByBatchId: vi.fn(),
     getHierarchyData: vi.fn(),
     updateMember: vi.fn(),
@@ -2338,6 +2339,59 @@ describe('BatchDetail component', () => {
           'test-user-id'
         );
       });
+    });
+
+    it('remains strictly read-only on mount for un-backfilled legacy batches (0 Firestore write calls)', async () => {
+      const legacyBatchWithoutSummary: Batch = {
+        id: 405,
+        comment: 'Lote Legacy Read-Only',
+        region_id: 1,
+        district_id: 10,
+        group_id: 100,
+        recognition_type: 'sct-wood-badge',
+        created_at: '2024-04-01T10:00:00.000Z',
+        user_id: 'test-user-id'
+      };
+      const legacyMembers: ScoutMember[] = [
+        {
+          identity: 'V-55555555',
+          first_names: 'Carlos',
+          last_names: 'Legacy',
+          birth_date: '2000-01-01',
+          member_type: 'young',
+          status: 'active',
+          batch_id: 405,
+          region_id: 1,
+          district_id: 10,
+          group_id: 100
+        }
+      ];
+
+      vi.mocked(api.getBatchById).mockResolvedValueOnce(legacyBatchWithoutSummary);
+      vi.mocked(api.getMembersByBatchId).mockResolvedValueOnce(legacyMembers);
+      vi.mocked(api.getHierarchyData).mockResolvedValueOnce({
+        regions: [{ id: 1, name: 'Región Capital' }],
+        districts: [{ id: 10, name: 'Distrito Sucre', region_id: 1 }],
+        groups: [{ id: 100, name: 'Grupo San Luis', district_id: 10 }]
+      });
+
+      render(
+        <MemoryRouter initialEntries={['/lotes/405']}>
+          <Routes>
+            <Route path="/lotes/:id" element={<BatchDetail />} />
+          </Routes>
+        </MemoryRouter>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Carlos Legacy')).toBeInTheDocument();
+      });
+
+      expect(api.updateBatch).not.toHaveBeenCalled();
+      expect(api.updateMember).not.toHaveBeenCalled();
+      expect(api.saveBatchMemberUpdates).not.toHaveBeenCalled();
+      expect(api.createMember).not.toHaveBeenCalled();
+      expect(api.deleteBatchMember).not.toHaveBeenCalled();
     });
   });
 });

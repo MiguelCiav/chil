@@ -16,7 +16,24 @@ vi.mock('../../../../features/batches/api', () => ({
 
 vi.mock('../../../../features/auth', () => ({
   useAuth: vi.fn(),
-  UserProfileMenu: () => <div data-testid="user-profile-menu">User Profile Menu</div>
+  UserProfileMenu: ({
+    onSyncData,
+    isSyncing,
+    syncCooldownMs
+  }: {
+    onSyncData?: () => void;
+    isSyncing?: boolean;
+    syncCooldownMs?: number;
+  }) => (
+    <div
+      data-testid="user-profile-menu"
+      data-has-sync={String(Boolean(onSyncData))}
+      data-is-syncing={String(Boolean(isSyncing))}
+      data-cooldown-ms={String(syncCooldownMs ?? 0)}
+    >
+      User Profile Menu
+    </div>
+  )
 }));
 
 describe('Sidebar component', () => {
@@ -204,27 +221,24 @@ describe('Sidebar component', () => {
     expect(handleClose).toHaveBeenCalledTimes(1);
   });
 
-  it('renders Sincronizar datos button when authenticated, clears scraper status cache, and triggers onSyncData', async () => {
+  it('omits Sincronizar datos from the sidebar and forwards sync props to UserProfileMenu', () => {
     const onSyncData = vi.fn();
-    window.localStorage.setItem(
-      'chil_scraper_status_user-123',
-      JSON.stringify({ status: { connected: true, status: 'active' }, cachedAt: Date.now() })
-    );
 
     render(
       <ScraperSettingsProvider>
         <MemoryRouter>
-          <Sidebar onSyncData={onSyncData} />
+          <Sidebar onSyncData={onSyncData} isSyncing={true} syncCooldownMs={90000} />
         </MemoryRouter>
       </ScraperSettingsProvider>
     );
 
-    const syncBtn = screen.getByRole('button', { name: /Sincronizar datos con el servidor/i });
-    fireEvent.click(syncBtn);
+    expect(
+      screen.queryByRole('button', { name: /Sincronizar datos/i })
+    ).not.toBeInTheDocument();
 
-    await waitFor(() => {
-      expect(onSyncData).toHaveBeenCalledTimes(1);
-    });
-    expect(window.localStorage.getItem('chil_scraper_status_user-123')).toBeNull();
+    const menu = screen.getByTestId('user-profile-menu');
+    expect(menu).toHaveAttribute('data-has-sync', 'true');
+    expect(menu).toHaveAttribute('data-is-syncing', 'true');
+    expect(menu).toHaveAttribute('data-cooldown-ms', '90000');
   });
 });

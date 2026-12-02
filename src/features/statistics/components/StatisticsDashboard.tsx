@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useCallback } from 'react';
 import { Download } from 'lucide-react';
 import { useStatisticsData } from '../hooks/useStatisticsData';
 import { FilterBar } from './FilterBar';
@@ -9,7 +9,9 @@ import { UnitDistributionCard } from './charts/UnitDistributionCard';
 import { DemographicsDonut } from './charts/DemographicsDonut';
 import { MonthlyTrendChart } from './charts/MonthlyTrendChart';
 import { Button, ErrorAlert } from '../../../components';
+import { HistoricalScopeBar } from '../../../domain/components';
 import { exportStatisticsPdf } from '../utils/statsPdfExport';
+import { getRecentTwoYearsLabel } from '../../../utils/datePeriod';
 
 export const StatisticsDashboard: React.FC = () => {
   const {
@@ -20,13 +22,33 @@ export const StatisticsDashboard: React.FC = () => {
     resetFilters,
     hasActiveFilters,
     loading,
+    loadingHistory,
     error,
+    historyError,
     refresh,
+    retryHistoryLoad,
+    loadAllHistory,
+    unloadedOlderBatchCount,
+    unloadedOlderMemberCount,
+    loadedBatchCount,
+    totalBatchCount,
     regions,
     availableDistricts,
     recognitionTypes,
     getFilterSummaryLabels
   } = useStatisticsData();
+
+  const handleLoadAllHistory = useCallback(() => {
+    void loadAllHistory()
+      .then(() => {
+        setFilter('period', 'all');
+        setFilter('startDate', '');
+        setFilter('endDate', '');
+      })
+      .catch(() => {
+        // Error banner is rendered inline via historyError
+      });
+  }, [loadAllHistory, setFilter]);
 
   if (loading) {
     return (
@@ -69,6 +91,8 @@ export const StatisticsDashboard: React.FC = () => {
     exportStatisticsPdf(stats, summary);
   };
 
+  const scopeLabel = getFilterSummaryLabels().periodLabel ?? getRecentTwoYearsLabel();
+
   return (
     <div className="max-w-7xl mx-auto space-y-6 font-sans py-2">
       {/* Page Header */}
@@ -89,14 +113,14 @@ export const StatisticsDashboard: React.FC = () => {
             onClick={handleExportPdf}
             icon={<Download className="w-4 h-4" />}
             className="whitespace-nowrap"
-            aria-label="Exportar todo"
+            aria-label="Exportar PDF"
           >
-            Exportar todo
+            Exportar PDF
           </Button>
         </div>
       </div>
 
-      {/* Filter Bar */}
+      {/* Filter Bar — always stays mounted during historical loading or errors */}
       <FilterBar
         filters={filters}
         setFilter={setFilter}
@@ -106,6 +130,24 @@ export const StatisticsDashboard: React.FC = () => {
         availableDistricts={availableDistricts}
         recognitionTypes={recognitionTypes}
       />
+
+      <HistoricalScopeBar
+        scopeLabel={scopeLabel}
+        loadedBatchCount={loadedBatchCount}
+        totalBatchCount={totalBatchCount}
+        unloadedOlderBatchCount={unloadedOlderBatchCount}
+        unloadedOlderMemberCount={unloadedOlderMemberCount}
+        loadingHistory={loadingHistory}
+        onLoadAllHistory={handleLoadAllHistory}
+      />
+
+      {historyError && (
+        <ErrorAlert
+          variant="inline"
+          message={historyError}
+          onRetry={retryHistoryLoad}
+        />
+      )}
 
       {/* Section 1: Tabla de reconocimientos entregados por Región */}
       <div>
@@ -139,4 +181,3 @@ export const StatisticsDashboard: React.FC = () => {
     </div>
   );
 };
-

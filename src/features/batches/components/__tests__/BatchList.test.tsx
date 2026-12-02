@@ -12,7 +12,13 @@ vi.mock('../../api', () => ({
   getBatchById: vi.fn(),
   getAllMembers: vi.fn(),
   getMembersByBatchId: vi.fn(),
+  getMembersByBatchIds: vi.fn(),
   getHierarchyData: vi.fn(),
+  getBundledHierarchyData: vi.fn(() => ({
+    regions: [{ id: 1, name: 'Región Capital' }, { id: 2, name: 'Región Andina' }],
+    districts: [{ id: 10, name: 'Distrito Sucre', region_id: 1 }, { id: 20, name: 'Distrito Norte', region_id: 2 }],
+    groups: [{ id: 100, name: 'Grupo San Luis', district_id: 10 }, { id: 200, name: 'Grupo Scouts 45', district_id: 20 }]
+  })),
   deleteBatch: vi.fn(),
   mergeBatches: vi.fn(),
   getRecognitionBadgeStyle: vi.fn(() => ({
@@ -73,7 +79,16 @@ describe('BatchList component', () => {
       district_id: 10,
       group_id: 100,
       recognition_type: 'sct-go-solar',
-      created_at: '2026-08-20T10:00:00.000Z'
+      created_at: '2026-08-20T10:00:00.000Z',
+      summary: {
+        version: 1 as const,
+        member_count: 2,
+        pending_count: 0,
+        eligible_count: 2,
+        region_keys: ['id:1'],
+        district_keys: ['id:10'],
+        group_keys: ['id:100']
+      }
     },
     {
       id: 102,
@@ -82,7 +97,16 @@ describe('BatchList component', () => {
       district_id: 20,
       group_id: 200,
       recognition_type: 'sct-wood-badge',
-      created_at: '2026-08-21T11:00:00.000Z'
+      created_at: '2026-08-21T11:00:00.000Z',
+      summary: {
+        version: 1 as const,
+        member_count: 1,
+        pending_count: 0,
+        eligible_count: 1,
+        region_keys: ['id:2'],
+        district_keys: ['id:20'],
+        group_keys: ['id:200']
+      }
     }
   ];
 
@@ -109,6 +133,12 @@ describe('BatchList component', () => {
     localStorage.clear();
     localStorage.setItem('chil_tour_batch-list-tour_test-user-id', 'true');
     vi.mocked(recognitions.getAllRecognitionTypes).mockResolvedValue(mockRecTypes);
+    vi.mocked(api.getMembersByBatchId).mockImplementation(async (batchId) =>
+      mockMembers.filter((m) => m.batch_id === batchId)
+    );
+    vi.mocked(api.getMembersByBatchIds).mockImplementation(async (batchIds) =>
+      mockMembers.filter((m) => m.batch_id !== undefined && batchIds.includes(m.batch_id))
+    );
   });
 
   it('renders table with batches data, and verifies storage path is not rendered', async () => {
@@ -144,6 +174,8 @@ describe('BatchList component', () => {
     expect(within(table).getByText('Grupo San Luis')).toBeInTheDocument();
     expect(within(table).getByText('2 Miembros')).toBeInTheDocument();
     expect(within(table).getByText('1 Miembros')).toBeInTheDocument();
+    // /lotes must execute 0 getAllMembers reads on mount
+    expect(api.getAllMembers).not.toHaveBeenCalled();
   });
 
   it('renders only single 3-dots actions button per row and no loose action icon buttons', async () => {
@@ -686,14 +718,17 @@ describe('BatchList component', () => {
     // Click merge button to open modal
     fireEvent.click(mergeBtn);
 
-    // Modal is open
+    // Modal is open and lazily loads members for selected batches
     expect(screen.getByText('Fusionar Lotes Seleccionados')).toBeInTheDocument();
 
-    // Confirm merge
+    // Confirm merge once preview members finish loading
     const confirmBtn = screen.getByRole('button', { name: 'Fusionar lotes' });
+    await waitFor(() => {
+      expect(confirmBtn).not.toBeDisabled();
+    });
     fireEvent.click(confirmBtn);
 
-    // Check merge success toast and modal closed
+    // Check merge success toast and modal closed without calling getAllMembers
     await waitFor(() => {
       expect(api.mergeBatches).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -703,6 +738,7 @@ describe('BatchList component', () => {
       );
       expect(screen.getByText('¡Lotes fusionados exitosamente en el Lote #9999!')).toBeInTheDocument();
     });
+    expect(api.getAllMembers).not.toHaveBeenCalled();
 
     // Merge button disappears as selection is reset
     await waitFor(() => {
@@ -719,7 +755,16 @@ describe('BatchList component', () => {
         district_id: 0,
         group_id: 0,
         recognition_type: 'sct-go-solar',
-        created_at: '2026-08-21T11:00:00.000Z'
+        created_at: '2026-08-21T11:00:00.000Z',
+        summary: {
+          version: 1 as const,
+          member_count: 5,
+          pending_count: 1,
+          eligible_count: 4,
+          region_keys: ['id:1'],
+          district_keys: ['id:10'],
+          group_keys: ['id:1', 'id:2', 'id:3', 'id:10']
+        }
       },
       {
         id: 502,
@@ -728,7 +773,16 @@ describe('BatchList component', () => {
         district_id: 0,
         group_id: 0,
         recognition_type: 'sct-go-solar',
-        created_at: '2026-08-21T12:00:00.000Z'
+        created_at: '2026-08-21T12:00:00.000Z',
+        summary: {
+          version: 1 as const,
+          member_count: 0,
+          pending_count: 0,
+          eligible_count: 0,
+          region_keys: ['0'],
+          district_keys: ['0'],
+          group_keys: ['0']
+        }
       }
     ];
     const multiHierarchy = {
@@ -744,16 +798,8 @@ describe('BatchList component', () => {
         { id: 10, name: 'Grupo 10', district_id: 10 }
       ]
     };
-    const multiMembers: ScoutMember[] = [
-      { identity: 'V-1', status: 'active', batch_id: 501, first_names: 'A', last_names: 'B', birth_date: '2000-01-01', member_type: 'young', region_id: 1, district_id: 10, group_id: 1 },
-      { identity: 'V-2', status: 'active', batch_id: 501, first_names: 'C', last_names: 'D', birth_date: '2000-01-01', member_type: 'young', region_id: 1, district_id: 10, group_id: 2 },
-      { identity: 'V-3', status: 'active', batch_id: 501, first_names: 'E', last_names: 'F', birth_date: '2000-01-01', member_type: 'young', region_id: 1, district_id: 10, group_id: 3 },
-      { identity: 'V-4', status: 'active', batch_id: 501, first_names: 'G', last_names: 'H', birth_date: '2000-01-01', member_type: 'young', region_id: 1, district_id: 10, group_id: 10 },
-      { identity: 'V-5', status: 'pending', batch_id: 501, first_names: 'I', last_names: 'J', birth_date: '2000-01-01', member_type: 'young', region_id: 0, district_id: 0, group_id: 0 }
-    ];
 
     vi.mocked(api.getAllBatches).mockResolvedValueOnce(multiBatches);
-    vi.mocked(api.getAllMembers).mockResolvedValueOnce(multiMembers);
     vi.mocked(api.getHierarchyData).mockResolvedValueOnce(multiHierarchy);
 
     render(
@@ -789,7 +835,16 @@ describe('BatchList component', () => {
         district_id: 0,
         group_id: 0,
         recognition_type: 'sct-go-solar',
-        created_at: '2026-08-21T11:00:00.000Z'
+        created_at: '2026-08-21T11:00:00.000Z',
+        summary: {
+          version: 1 as const,
+          member_count: 1,
+          pending_count: 0,
+          eligible_count: 1,
+          region_keys: ['id:1'],
+          district_keys: ['id:10'],
+          group_keys: ['id:1']
+        }
       },
       {
         id: 602,
@@ -798,7 +853,16 @@ describe('BatchList component', () => {
         district_id: 0,
         group_id: 0,
         recognition_type: 'sct-wood-badge',
-        created_at: '2026-08-21T12:00:00.000Z'
+        created_at: '2026-08-21T12:00:00.000Z',
+        summary: {
+          version: 1 as const,
+          member_count: 2,
+          pending_count: 0,
+          eligible_count: 2,
+          region_keys: ['id:1', 'nacional'],
+          district_keys: ['id:10'],
+          group_keys: ['id:10']
+        }
       },
       {
         id: 603,
@@ -807,7 +871,16 @@ describe('BatchList component', () => {
         district_id: 0,
         group_id: 0,
         recognition_type: 'sct-custom',
-        created_at: '2026-08-21T13:00:00.000Z'
+        created_at: '2026-08-21T13:00:00.000Z',
+        summary: {
+          version: 1 as const,
+          member_count: 1,
+          pending_count: 0,
+          eligible_count: 1,
+          region_keys: ['0'],
+          district_keys: ['0'],
+          group_keys: ['no_scout']
+        }
       }
     ];
     const filterHierarchy = {
@@ -821,15 +894,8 @@ describe('BatchList component', () => {
         { id: 10, name: 'Grupo 10', district_id: 10 }
       ]
     };
-    const filterMembers: ScoutMember[] = [
-      { identity: 'V-1', status: 'active', batch_id: 601, first_names: 'A', last_names: 'B', birth_date: '2000-01-01', member_type: 'young', region_id: 1, district_id: 10, group_id: 1 },
-      { identity: 'V-2', status: 'active', batch_id: 602, first_names: 'C', last_names: 'D', birth_date: '2000-01-01', member_type: 'young', region_id: 1, district_id: 10, group_id: 10 },
-      { identity: 'V-3', status: 'active', batch_id: 602, first_names: 'E', last_names: 'F', birth_date: '2000-01-01', member_type: 'adult', region_id: 0, district_id: 0, group_id: 0, unit: 'institucional' },
-      { identity: 'V-4', status: 'active', batch_id: 603, first_names: 'G', last_names: 'H', birth_date: '2000-01-01', member_type: 'adult', region_id: 0, district_id: 0, group_id: 0, unit: 'no_scout' }
-    ];
 
     vi.mocked(api.getAllBatches).mockResolvedValueOnce(filterBatches);
-    vi.mocked(api.getAllMembers).mockResolvedValueOnce(filterMembers);
     vi.mocked(api.getHierarchyData).mockResolvedValueOnce(filterHierarchy);
 
     render(
@@ -906,16 +972,20 @@ describe('BatchList component', () => {
         district_id: 10,
         group_id: 100,
         recognition_type: 'sct-go-solar',
-        created_at: '2026-08-22T10:00:00.000Z'
+        created_at: '2026-08-22T10:00:00.000Z',
+        summary: {
+          version: 1 as const,
+          member_count: 1,
+          pending_count: 1,
+          eligible_count: 0,
+          region_keys: ['id:1'],
+          district_keys: ['id:10'],
+          group_keys: ['id:100']
+        }
       }
-    ];
-    const membersFixture: ScoutMember[] = [
-      ...mockMembers,
-      { identity: 'V-P1', status: 'pending', batch_id: 103, first_names: 'P', last_names: 'User', birth_date: '2000-01-01', member_type: 'young' }
     ];
 
     vi.mocked(api.getAllBatches).mockResolvedValueOnce(batchesFixture);
-    vi.mocked(api.getAllMembers).mockResolvedValueOnce(membersFixture);
     vi.mocked(api.getHierarchyData).mockResolvedValueOnce(mockHierarchy);
 
     let resolveRecType!: (val: recognitions.RecognitionType | null) => void;
@@ -942,7 +1012,9 @@ describe('BatchList component', () => {
     fireEvent.click(screen.getByLabelText('Acciones del lote 101'));
     fireEvent.click(screen.getByRole('button', { name: /^Descargar reconocimientos \(ZIP\)$/i }));
 
-    expect(screen.getByText('Generando certificados')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Generando certificados')).toBeInTheDocument();
+    });
     expect(screen.getByText('Preparando lote...')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Cancelar' }));
@@ -956,6 +1028,68 @@ describe('BatchList component', () => {
     expect(recognitions.generateBatchCertificatesZip).not.toHaveBeenCalled();
     expect(alertSpy).not.toHaveBeenCalled();
     alertSpy.mockRestore();
+  });
+
+  it('degrades un-backfilled legacy batches with 0 member reads, keeps ZIP enabled, warns if 0 eligible, and shows notice when filtered', async () => {
+    const legacyBatch = {
+      id: 777,
+      comment: 'Lote Antiguo Sin Resumen',
+      region_id: 1,
+      district_id: 10,
+      group_id: 100,
+      recognition_type: 'sct-go-solar',
+      created_at: '2024-05-10T10:00:00.000Z'
+    };
+
+    vi.mocked(api.getAllBatches).mockResolvedValueOnce([legacyBatch]);
+    vi.mocked(api.getHierarchyData).mockResolvedValueOnce(mockHierarchy);
+    vi.mocked(api.getMembersByBatchId).mockResolvedValueOnce([
+      {
+        identity: 'V-P9',
+        status: 'pending',
+        batch_id: 777,
+        first_names: 'Solo',
+        last_names: 'Pendiente',
+        birth_date: '2000-01-01',
+        member_type: 'young'
+      }
+    ]);
+
+    render(
+      <MemoryRouter>
+        <BatchList />
+      </MemoryRouter>
+    );
+
+    const table = await screen.findByRole('table');
+    await waitFor(() => {
+      expect(within(table).getByText('Sin calcular')).toBeInTheDocument();
+    });
+    expect(within(table).getByText('—')).toBeInTheDocument();
+    expect(api.getAllMembers).not.toHaveBeenCalled();
+
+    // Filter by Completitud = Sin calcular -> notice banner shown
+    fireEvent.click(screen.getByRole('button', { name: /Filtros/i }));
+    fireEvent.change(screen.getByLabelText('Filtrar por completitud'), {
+      target: { value: 'unknown' }
+    });
+    expect(
+      screen.getByText(/Hay 1 lote\(s\) antiguos sin resumen calculado/i)
+    ).toBeInTheDocument();
+
+    // ZIP download stays enabled on legacy row; clicking fetches batch members and warns if 0 eligible
+    fireEvent.click(screen.getByLabelText('Acciones del lote 777'));
+    const zipBtn = screen.getByRole('button', { name: /^Descargar reconocimientos \(ZIP\)$/i });
+    expect(zipBtn).not.toBeDisabled();
+    fireEvent.click(zipBtn);
+
+    await waitFor(() => {
+      expect(api.getMembersByBatchId).toHaveBeenCalledWith(777);
+      expect(
+        screen.getByText('Este lote no tiene miembros elegibles para descargar certificados.')
+      ).toBeInTheDocument();
+    });
+    expect(recognitions.generateBatchCertificatesZip).not.toHaveBeenCalled();
   });
 });
 

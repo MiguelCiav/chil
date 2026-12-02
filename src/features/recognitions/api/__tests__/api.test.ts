@@ -514,10 +514,88 @@ describe('Recognition Types API Layer', () => {
       );
       expect(setMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'recognition_types/sct-wood-badge' }),
-        expect.objectContaining({ template: expect.anything() }),
+        expect.objectContaining({
+          template: expect.anything(),
+          template_updated_at: expect.any(String)
+        }),
         { merge: true }
       );
       expect(commitMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('refreshes recognition catalog via forceRefresh and re-fetches templates only when template_updated_at advances', async () => {
+      const adapter = createInMemoryPersistentAdapter();
+      setPersistentCacheAdapterForTests(adapter);
+      clearAllSessionCaches();
+
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        empty: false,
+        docs: [
+          {
+            id: 'sct-etag',
+            data: () => ({
+              name: 'ETag Rec',
+              created_at: '2026-01-01T00:00:00.000Z',
+              template_updated_at: '2026-01-01T10:00:00.000Z'
+            })
+          }
+        ]
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+
+      vi.mocked(firestore.getDoc).mockResolvedValueOnce({
+        exists: () => true,
+        id: 'sct-etag',
+        data: () => ({ template: { background_url: 'v1-bg', fields: [] } })
+      } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
+
+      await getAllRecognitionTypes('test-user-uid');
+      const v1 = await getRecognitionTypeById('sct-etag');
+      expect(v1?.template?.background_url).toBe('v1-bg');
+      expect(firestore.getDoc).toHaveBeenCalledTimes(1);
+
+      // Force refresh catalog with unchanged template_updated_at -> template stays cached (0 getDoc reads)
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        empty: false,
+        docs: [
+          {
+            id: 'sct-etag',
+            data: () => ({
+              name: 'ETag Rec',
+              created_at: '2026-01-01T00:00:00.000Z',
+              template_updated_at: '2026-01-01T10:00:00.000Z'
+            })
+          }
+        ]
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      await getAllRecognitionTypes('test-user-uid', { forceRefresh: true });
+      const stillV1 = await getRecognitionTypeById('sct-etag');
+      expect(stillV1?.template?.background_url).toBe('v1-bg');
+      expect(firestore.getDoc).toHaveBeenCalledTimes(1);
+
+      // Force refresh catalog with newer template_updated_at -> ETag mismatch triggers template re-fetch
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        empty: false,
+        docs: [
+          {
+            id: 'sct-etag',
+            data: () => ({
+              name: 'ETag Rec',
+              created_at: '2026-01-01T00:00:00.000Z',
+              template_updated_at: '2026-02-01T10:00:00.000Z'
+            })
+          }
+        ]
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDoc).mockResolvedValueOnce({
+        exists: () => true,
+        id: 'sct-etag',
+        data: () => ({ template: { background_url: 'v2-bg', fields: [] } })
+      } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
+
+      await getAllRecognitionTypes('test-user-uid', { forceRefresh: true });
+      const v2 = await getRecognitionTypeById('sct-etag');
+      expect(v2?.template?.background_url).toBe('v2-bg');
+      expect(firestore.getDoc).toHaveBeenCalledTimes(2);
     });
 
     it('rejects template payload exceeding Firestore 1 MB document limit', async () => {

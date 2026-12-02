@@ -20,6 +20,7 @@ describe('Shared Modals (DeleteBatchModal & EditMemberModal)', () => {
     it('renders correctly in batch object mode (with groupTokens)', () => {
       const mockBatch: BatchRowData = {
         id: 101,
+        hasSummary: true,
         batch: {
           id: 101,
           region_id: 1,
@@ -52,6 +53,7 @@ describe('Shared Modals (DeleteBatchModal & EditMemberModal)', () => {
     it('omits group detail when batch.groupTokens resolves to No aplica and comment is empty', () => {
       const mockBatch: BatchRowData = {
         id: 102,
+        hasSummary: true,
         batch: {
           id: 102,
           region_id: 0,

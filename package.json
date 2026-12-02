@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "test": "vitest",
     "lint": "eslint .",
-    "seed-hierarchy": "node scripts/seed-hierarchy.mjs"
+    "seed-hierarchy": "node scripts/seed-hierarchy.mjs",
+    "backfill-batch-summaries": "node scripts/backfill-batch-summaries.mjs"
   },
   "dependencies": {
     "@hookform/resolvers": "^5.2.2",

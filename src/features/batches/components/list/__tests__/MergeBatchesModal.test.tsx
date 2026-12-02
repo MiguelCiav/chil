@@ -2,11 +2,35 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MergeBatchesModal, BatchMergeOption } from '../MergeBatchesModal';
 import * as api from '../../../api';
-import { Batch } from '../../../types';
+import { Batch, ScoutMember } from '../../../types';
 
 vi.mock('../../../api', () => ({
-  mergeBatches: vi.fn()
+  mergeBatches: vi.fn(),
+  getMembersByBatchIds: vi.fn(),
+  getBundledHierarchyData: vi.fn(() => ({
+    regions: [{ id: 1, name: 'Región Capital' }],
+    districts: [{ id: 10, name: 'Distrito Sucre', region_id: 1 }],
+    groups: [
+      { id: 100, name: 'Grupo San Luis', district_id: 10 },
+      { id: 1, name: 'Grupo 1', district_id: 10 },
+      { id: 2, name: 'Grupo 2', district_id: 10 }
+    ]
+  }))
 }));
+
+function makeMember(batchId: number, idx: number, overrides: Partial<ScoutMember> = {}): ScoutMember {
+  return {
+    identity: `V-${batchId}${idx}`,
+    first_names: `Nombre ${idx}`,
+    last_names: `Apellido ${idx}`,
+    birth_date: '2005-01-01',
+    member_type: 'young',
+    status: 'active',
+    batch_id: batchId,
+    group_id: 100,
+    ...overrides
+  };
+}
 
 describe('MergeBatchesModal component', () => {
   const mockBatches: BatchMergeOption[] = [
@@ -23,7 +47,7 @@ describe('MergeBatchesModal component', () => {
       },
       created_at: '2026-08-01T10:00:00.000Z',
       formattedDate: '01 ago. 2026',
-      groupTokens: [{ kind: 'id', key: 'id:100', id: 100, label: 'Grupo San Luis', count: 3 }],
+      groupTokens: [{ kind: 'id', key: 'id:100', id: 100, label: 'Grupo San Luis' }],
       groupName: 'Grupo San Luis',
       recognitionName: 'Insignia de Madera',
       memberCount: 3
@@ -41,18 +65,35 @@ describe('MergeBatchesModal component', () => {
       },
       created_at: '2026-08-15T15:00:00.000Z',
       formattedDate: '15 ago. 2026',
-      groupTokens: [{ kind: 'id', key: 'id:100', id: 100, label: 'Grupo San Luis', count: 5 }],
+      groupTokens: [{ kind: 'id', key: 'id:100', id: 100, label: 'Grupo San Luis' }],
       groupName: 'Grupo San Luis',
       recognitionName: 'Insignia de Madera',
       memberCount: 5
     }
   ];
 
+  const defaultFetchedMembers: ScoutMember[] = [
+    makeMember(101, 1),
+    makeMember(101, 2),
+    makeMember(101, 3),
+    makeMember(102, 1),
+    makeMember(102, 2),
+    makeMember(102, 3),
+    makeMember(102, 4),
+    makeMember(102, 5)
+  ];
+
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.getMembersByBatchIds).mockResolvedValue(defaultFetchedMembers);
   });
 
-  it('renders modal with selected batches, combined count and preview metrics', () => {
+  it('lazily loads selected batch members on open, disables submit while loading, and renders combined metrics', async () => {
+    let resolveMembers!: (members: ScoutMember[]) => void;
+    vi.mocked(api.getMembersByBatchIds).mockImplementationOnce(
+      () => new Promise((res) => { resolveMembers = res; })
+    );
+
     render(
       <MergeBatchesModal
         isOpen={true}
@@ -64,41 +105,85 @@ describe('MergeBatchesModal component', () => {
     );
 
     expect(screen.getByText('Fusionar Lotes Seleccionados')).toBeInTheDocument();
+    expect(screen.getByText('Cargando miembros...')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Fusionar lotes/i })).toBeDisabled();
+    expect(api.getMembersByBatchIds).toHaveBeenCalledWith([101, 102], 'user-123');
+
+    resolveMembers(defaultFetchedMembers);
+
+    await waitFor(() => {
+      expect(screen.getByText('8 miembros únicos')).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Fusionar lotes/i })).not.toBeDisabled();
     expect(screen.getByText('Lote #101')).toBeInTheDocument();
     expect(screen.getByText('Lote #102')).toBeInTheDocument();
     expect(screen.getByText('3 miembros')).toBeInTheDocument();
     expect(screen.getByText('5 miembros')).toBeInTheDocument();
-
-    // Combined members: 3 + 5 = 8
-    expect(screen.getByText('8 miembros únicos')).toBeInTheDocument();
-
-    // Newest date: 15 ago. 2026 appears in list and in preview summary
     expect(screen.getAllByText('15 ago. 2026').length).toBeGreaterThanOrEqual(1);
-
-    // Shared group: Grupo San Luis appears in list and preview summary
     expect(screen.getAllByText('Grupo San Luis').length).toBeGreaterThanOrEqual(1);
-
-    // Shared recognition: Insignia de Madera appears in list and preview summary
     expect(screen.getAllByText('Insignia de Madera').length).toBeGreaterThanOrEqual(1);
   });
 
-  it('displays consolidated group labels and combined recognition when batches differ', () => {
+  it('shows error alert with retry when lazy member load fails and refreshes null legacy counts after retry', async () => {
+    const legacyBatches: BatchMergeOption[] = [
+      { ...mockBatches[0], memberCount: null },
+      { ...mockBatches[1], memberCount: null }
+    ];
+
+    vi.mocked(api.getMembersByBatchIds)
+      .mockRejectedValueOnce(new Error('Network down'))
+      .mockResolvedValueOnce(defaultFetchedMembers);
+
+    render(
+      <MergeBatchesModal
+        isOpen={true}
+        onClose={vi.fn()}
+        selectedBatches={legacyBatches}
+        onMergeSuccess={vi.fn()}
+        userId="user-123"
+      />
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText('No se pudieron cargar los miembros de los lotes seleccionados.')
+      ).toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /Fusionar lotes/i })).toBeDisabled();
+    expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(2);
+
+    fireEvent.click(screen.getByRole('button', { name: /Reintentar/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('8 miembros únicos')).toBeInTheDocument();
+    });
+    expect(screen.getByText('3 miembros')).toBeInTheDocument();
+    expect(screen.getByText('5 miembros')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Fusionar lotes/i })).not.toBeDisabled();
+  });
+
+  it('displays consolidated group labels and combined recognition when batches differ', async () => {
     const differingBatches: BatchMergeOption[] = [
       {
         ...mockBatches[0],
-        groupTokens: [{ kind: 'id', key: 'id:1', id: 1, label: 'Grupo 1', count: 3 }],
+        groupTokens: [{ kind: 'id', key: 'id:1', id: 1, label: 'Grupo 1' }],
         groupName: 'Grupo 1',
         recognitionName: 'Insignia de Madera',
         batch: { ...mockBatches[0].batch, group_id: 1, recognition_type: 'sct-wood-badge' }
       },
       {
         ...mockBatches[1],
-        groupTokens: [{ kind: 'id', key: 'id:2', id: 2, label: 'Grupo 2', count: 5 }],
+        groupTokens: [{ kind: 'id', key: 'id:2', id: 2, label: 'Grupo 2' }],
         groupName: 'Grupo 2',
         recognitionName: 'Go Solar',
         batch: { ...mockBatches[1].batch, group_id: 2, recognition_type: 'sct-go-solar' }
       }
     ];
+
+    vi.mocked(api.getMembersByBatchIds).mockResolvedValueOnce([
+      makeMember(101, 1, { group_id: 1 }),
+      makeMember(102, 1, { group_id: 2 })
+    ]);
 
     render(
       <MergeBatchesModal
@@ -109,7 +194,9 @@ describe('MergeBatchesModal component', () => {
       />
     );
 
-    expect(screen.getByText('Grupo 1, Grupo 2')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('Grupo 1, Grupo 2')).toBeInTheDocument();
+    });
     expect(screen.getByText('Insignia de Madera (combinado)')).toBeInTheDocument();
   });
 
@@ -140,10 +227,14 @@ describe('MergeBatchesModal component', () => {
       />
     );
 
+    const submitBtn = screen.getByRole('button', { name: /Fusionar lotes/i });
+    await waitFor(() => {
+      expect(submitBtn).not.toBeDisabled();
+    });
+
     const commentInput = screen.getByPlaceholderText(/Ej.: Lote fusionado correspondiente/i);
     fireEvent.change(commentInput, { target: { value: 'Fusión final' } });
 
-    const submitBtn = screen.getByRole('button', { name: /Fusionar lotes/i });
     fireEvent.click(submitBtn);
 
     await waitFor(() => {
@@ -172,6 +263,9 @@ describe('MergeBatchesModal component', () => {
     );
 
     const submitBtn = screen.getByRole('button', { name: /Fusionar lotes/i });
+    await waitFor(() => {
+      expect(submitBtn).not.toBeDisabled();
+    });
     fireEvent.click(submitBtn);
 
     await waitFor(() => {
@@ -179,7 +273,7 @@ describe('MergeBatchesModal component', () => {
     });
   });
 
-  it('calls onClose when Cancelar button is clicked', () => {
+  it('calls onClose when Cancelar button is clicked', async () => {
     const onCloseMock = vi.fn();
     render(
       <MergeBatchesModal
@@ -196,71 +290,61 @@ describe('MergeBatchesModal component', () => {
     expect(onCloseMock).toHaveBeenCalled();
   });
 
-  it('shows exact deduplicated count, consolidated duplicates, and non-blocking warning for repeated manual codes across distinct members', () => {
-    const batchesWithMembers: BatchMergeOption[] = [
+  it('shows exact deduplicated count, consolidated duplicates, and non-blocking warning for repeated manual codes across distinct members', async () => {
+    vi.mocked(api.getMembersByBatchIds).mockResolvedValueOnce([
       {
-        ...mockBatches[0],
-        memberCount: 2,
-        members: [
-          {
-            identity: '12345678',
-            first_names: 'Ana',
-            last_names: 'Perez',
-            birth_date: '2005-01-01',
-            member_type: 'young',
-            status: 'pending',
-            batch_id: 101
-          },
-          {
-            identity: '11111111',
-            first_names: 'Juan',
-            last_names: 'Uno',
-            birth_date: '2005-01-01',
-            member_type: 'young',
-            status: 'active',
-            recognition_code: 'SP-001',
-            batch_id: 101
-          }
-        ]
+        identity: '12345678',
+        first_names: 'Ana',
+        last_names: 'Perez',
+        birth_date: '2005-01-01',
+        member_type: 'young',
+        status: 'pending',
+        batch_id: 101
       },
       {
-        ...mockBatches[1],
-        memberCount: 2,
-        members: [
-          {
-            identity: 'V-12.345.678',
-            first_names: 'Ana',
-            last_names: 'Perez',
-            birth_date: '2005-01-01',
-            member_type: 'young',
-            status: 'active',
-            recognition_code: 'SP-002',
-            batch_id: 102
-          },
-          {
-            identity: '22222222',
-            first_names: 'Maria',
-            last_names: 'Dos',
-            birth_date: '2005-01-01',
-            member_type: 'young',
-            status: 'active',
-            recognition_code: 'SP-001',
-            batch_id: 102
-          }
-        ]
+        identity: '11111111',
+        first_names: 'Juan',
+        last_names: 'Uno',
+        birth_date: '2005-01-01',
+        member_type: 'young',
+        status: 'active',
+        recognition_code: 'SP-001',
+        batch_id: 101
+      },
+      {
+        identity: 'V-12.345.678',
+        first_names: 'Ana',
+        last_names: 'Perez',
+        birth_date: '2005-01-01',
+        member_type: 'young',
+        status: 'active',
+        recognition_code: 'SP-002',
+        batch_id: 102
+      },
+      {
+        identity: '22222222',
+        first_names: 'Maria',
+        last_names: 'Dos',
+        birth_date: '2005-01-01',
+        member_type: 'young',
+        status: 'active',
+        recognition_code: 'SP-001',
+        batch_id: 102
       }
-    ];
+    ]);
 
     render(
       <MergeBatchesModal
         isOpen={true}
         onClose={vi.fn()}
-        selectedBatches={batchesWithMembers}
+        selectedBatches={mockBatches}
         onMergeSuccess={vi.fn()}
       />
     );
 
-    expect(screen.getByText('3 miembros únicos')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByText('3 miembros únicos')).toBeInTheDocument();
+    });
     expect(screen.getByText('(1 duplicado consolidado)')).toBeInTheDocument();
     expect(
       screen.getByText(/Advertencia: 1 código manual repetido entre miembros distintos/i)

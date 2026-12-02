@@ -134,4 +134,54 @@ describe('UserProfileMenu component', () => {
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByText('scout@test.com')).not.toBeInTheDocument();
   });
+
+  it('renders Sincronizar datos when onSyncData is provided, invokes it, and displays countdown during cooldown', () => {
+    const onSyncData = vi.fn();
+    vi.mocked(authHook.useAuth).mockReturnValue({
+      user: {
+        uid: 'u-1',
+        email: 'scout@test.com',
+        displayName: 'Carlos Mendoza',
+        photoURL: null
+      },
+      loading: false,
+      login: vi.fn(),
+      register: vi.fn(),
+      logout: mockLogout,
+      resetPassword: vi.fn()
+    });
+
+    const { rerender } = render(
+      <MemoryRouter>
+        <UserProfileMenu onSyncData={onSyncData} isSyncing={false} syncCooldownMs={0} />
+      </MemoryRouter>
+    );
+
+    fireEvent.click(screen.getByLabelText('Menú de usuario'));
+    const syncItem = screen.getByRole('menuitem', { name: /Sincronizar datos/i });
+    expect(syncItem).not.toBeDisabled();
+    fireEvent.click(syncItem);
+    expect(onSyncData).toHaveBeenCalledTimes(1);
+
+    // Rerender in active cooldown (4m 15s remaining)
+    rerender(
+      <MemoryRouter>
+        <UserProfileMenu onSyncData={onSyncData} isSyncing={false} syncCooldownMs={255_000} />
+      </MemoryRouter>
+    );
+
+    fireEvent.click(screen.getByLabelText('Menú de usuario'));
+    const coolingItem = screen.getByRole('menuitem', { name: /Sincronizar datos/i });
+    expect(coolingItem).toBeDisabled();
+    expect(screen.getByText('Disponible en 04:15')).toBeInTheDocument();
+
+    // Rerender while actively syncing
+    rerender(
+      <MemoryRouter>
+        <UserProfileMenu onSyncData={onSyncData} isSyncing={true} syncCooldownMs={0} />
+      </MemoryRouter>
+    );
+    const syncingItem = screen.getByRole('menuitem', { name: /Sincronizando/i });
+    expect(syncingItem).toBeDisabled();
+  });
 });

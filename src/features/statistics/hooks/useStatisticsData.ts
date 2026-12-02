@@ -1,11 +1,6 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
-import {
-  getAllBatches,
-  getAllMembers,
-  getHierarchyData,
-  getRecognitionName
-} from '../../batches/api';
-import { getAllRecognitionTypes, RecognitionType } from '../../recognitions';
+import { useState, useMemo, useCallback } from 'react';
+import { getRecognitionName } from '../../batches/api';
+import { RecognitionType } from '../../recognitions';
 import { Batch, ScoutMember, Region, District, ScoutGroup, getUnitLabel } from '../../../types';
 import { StatisticsFilterState } from '../types';
 import {
@@ -15,14 +10,20 @@ import {
   resolveMemberHierarchy
 } from '../utils/statsCalculators';
 import { getAvailableDistricts, isNoAplicaDistrict } from '../../../utils/memberHierarchy';
-import { matchesDateRange } from '../../../utils/datePeriod';
+import {
+  getRecentTwoYearsLabel,
+  isValidIsoDateInput,
+  matchesDateRange,
+  selectBatchIdsForPeriod
+} from '../../../utils/datePeriod';
 import { FilterSummaryLabels } from '../utils/statsPdfExport';
 import { useAuth } from '../../auth';
+import { useScopedMembersData } from '../../../hooks/useScopedMembersData';
 
 
 export const initialFilterState: StatisticsFilterState = {
   searchTerm: '',
-  period: 'all',
+  period: 'recent-2-years',
   startDate: '',
   endDate: '',
   recognitionId: '',
@@ -199,18 +200,29 @@ export function filterMembersByCriteria(
 
 export function determineTargetYears(
   batches: Batch[],
-  filters: StatisticsFilterState
+  filters: StatisticsFilterState,
+  now: Date = new Date()
 ): { currentYear: number; previousYear: number } {
   let currentYear: number;
-  if (filters.period === 'this-year') {
-    currentYear = new Date().getFullYear();
-  } else if (filters.period === 'custom' && filters.startDate) {
-    currentYear = new Date(filters.startDate).getFullYear();
+  if (
+    filters.period === 'recent-2-years' ||
+    filters.period === 'this-year' ||
+    filters.period === 'this-month' ||
+    filters.period === 'last-30' ||
+    filters.period === 'last-90'
+  ) {
+    currentYear = now.getFullYear();
+  } else if (filters.period === 'custom') {
+    if (isValidIsoDateInput(filters.startDate)) {
+      currentYear = new Date(`${filters.startDate}T00:00:00.000`).getFullYear();
+    } else {
+      currentYear = now.getFullYear();
+    }
   } else {
     const allBatchYears = batches
       .map(b => (b.created_at ? new Date(b.created_at).getFullYear() : null))
       .filter((y): y is number => y !== null && !Number.isNaN(y));
-    currentYear = allBatchYears.length > 0 ? Math.max(...allBatchYears) : new Date().getFullYear();
+    currentYear = allBatchYears.length > 0 ? Math.max(...allBatchYears) : now.getFullYear();
   }
   return { currentYear, previousYear: currentYear - 1 };
 }
@@ -321,6 +333,8 @@ export function extractYearMembers(
 }
 
 function getPeriodSummaryLabel(filters: StatisticsFilterState): string | undefined {
+  if (filters.period === 'recent-2-years') return getRecentTwoYearsLabel();
+  if (filters.period === 'all') return 'Todo el histórico';
   if (filters.period === 'this-year') return 'Este Año';
   if (filters.period === 'this-month') return 'Este Mes';
   if (filters.period === 'last-30') return 'Últimos 30 días';
@@ -477,60 +491,59 @@ export function computeFilteredStatisticsDataset(params: ComputeFilteredStatisti
 
 export function useStatisticsData() {
   const { user } = useAuth();
-  const [batches, setBatches] = useState<Batch[]>([]);
-  const [members, setMembers] = useState<ScoutMember[]>([]);
-  const [regions, setRegions] = useState<Region[]>([]);
-  const [districts, setDistricts] = useState<District[]>([]);
-  const [groups, setGroups] = useState<ScoutGroup[]>([]);
-  const [recognitionTypes, setRecognitionTypes] = useState<RecognitionType[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
   const [filters, setFilters] = useState<StatisticsFilterState>(initialFilterState);
 
-  const [reloadTrigger, setReloadTrigger] = useState(0);
+  const selectRequiredBatchIds = useCallback(
+    (allBatches: Batch[]): number[] => {
+      const periodIds = selectBatchIdsForPeriod(
+        allBatches,
+        filters.period,
+        filters.startDate,
+        filters.endDate
+      );
 
-  useEffect(() => {
-    let isCancelled = false;
-    Promise.all([
-      getAllBatches(user?.uid),
-      getAllMembers(user?.uid),
-      getHierarchyData(),
-      getAllRecognitionTypes(user?.uid)
-    ])
-      .then(([batchList, memberList, hierarchy, recTypes]) => {
-        if (!isCancelled) {
-          setBatches(batchList ?? []);
-          setMembers(memberList ?? []);
-          setRegions(hierarchy.regions ?? []);
-          setDistricts(hierarchy.districts ?? []);
-          setGroups(hierarchy.groups ?? []);
-          setRecognitionTypes(recTypes ?? []);
-          setError(null);
-        }
-      })
-      .catch((err: unknown) => {
-        if (!isCancelled) {
-          console.error('Failed to load statistics data:', err);
-          const e = err as Error;
-          setError(e.message ?? 'Error al cargar los datos estadísticos');
-        }
-      })
-      .finally(() => {
-        if (!isCancelled) {
-          setLoading(false);
-        }
-      });
+      // Keep accounts with 0 recent batches strictly scoped when on recent-2-years
+      if (filters.period === 'recent-2-years' && periodIds.length === 0) {
+        return [];
+      }
 
-    return () => {
-      isCancelled = true;
-    };
-  }, [reloadTrigger, user?.uid]);
+      const idSet = new Set<number>(periodIds);
+      const { currentYear, previousYear } = determineTargetYears(allBatches, filters);
+      for (const batch of allBatches) {
+        if (!batch.created_at) continue;
+        const year = new Date(batch.created_at).getFullYear();
+        if (year === currentYear || year === previousYear) {
+          idSet.add(batch.id);
+        }
+      }
 
-  const refresh = useCallback(() => {
-    setLoading(true);
-    setReloadTrigger(prev => prev + 1);
-  }, []);
+      return Array.from(idSet);
+    },
+    [filters]
+  );
+
+  const {
+    batches,
+    members,
+    hierarchy,
+    recognitionTypes,
+    loadedBatchIds,
+    loading,
+    loadingHistory,
+    error,
+    historyError,
+    refresh,
+    retryHistoryLoad,
+    loadAllHistory,
+    unloadedOlderBatchCount,
+    unloadedOlderMemberCount,
+    isFullHistoryLoaded
+  } = useScopedMembersData({
+    userId: user?.uid,
+    selectRequiredBatchIds
+  });
+
+  const { regions, districts, groups } = hierarchy;
 
   const setFilter = useCallback(<K extends keyof StatisticsFilterState>(key: K, value: StatisticsFilterState[K]) => {
     setFilters(prev => {
@@ -550,7 +563,7 @@ export function useStatisticsData() {
   const hasActiveFilters = useMemo(() => {
     return (
       Boolean(filters.searchTerm?.trim()) ||
-      filters.period !== 'all' ||
+      filters.period !== 'recent-2-years' ||
       Boolean(filters.startDate) ||
       Boolean(filters.endDate) ||
       Boolean(filters.recognitionId) ||
@@ -590,8 +603,17 @@ export function useStatisticsData() {
     resetFilters,
     hasActiveFilters,
     loading,
+    loadingHistory,
     error,
+    historyError,
     refresh,
+    retryHistoryLoad,
+    loadAllHistory,
+    unloadedOlderBatchCount,
+    unloadedOlderMemberCount,
+    isFullHistoryLoaded,
+    loadedBatchCount: loadedBatchIds.size,
+    totalBatchCount: batches.length,
     regions,
     districts,
     availableDistricts,

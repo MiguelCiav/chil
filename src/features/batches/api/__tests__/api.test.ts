@@ -14,6 +14,7 @@ import {
   saveBatchMemberUpdates,
   deleteBatchMember,
   getMembersByBatchId,
+  getMembersByBatchIds,
   getAllMembers,
   getMemberDocId,
   commitChunkedBatches,
@@ -79,12 +80,14 @@ vi.mock('firebase/firestore', async (importOriginal) => {
     getDocs: vi.fn(),
     getDoc: vi.fn(),
     setDoc: vi.fn(),
+    updateDoc: vi.fn(),
     query: vi.fn(),
     where: vi.fn(),
     writeBatch: vi.fn(() => ({
       set: vi.fn(),
+      update: vi.fn(),
       delete: vi.fn(),
-      commit: vi.fn()
+      commit: vi.fn().mockResolvedValue(undefined)
     })),
     deleteDoc: vi.fn()
   };
@@ -199,11 +202,22 @@ describe('Batches API Layer', () => {
       expect(writtenObject.region_id).toBe(0);
     });
 
-    it('updates an existing batch preserving created_at date', async () => {
+    it('updates an existing batch preserving created_at date and recomputing summary on territory change', async () => {
+      clearAllSessionCaches();
       vi.mocked(firestore.getDoc).mockResolvedValueOnce({
         exists: () => true,
-        data: () => ({ created_at: '2026-01-01T00:00:00.000Z' })
+        data: () => ({
+          id: 1234,
+          region_id: 2,
+          district_id: 20,
+          group_id: 200,
+          created_at: '2026-01-01T00:00:00.000Z'
+        })
       } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        docs: []
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.updateDoc).mockResolvedValueOnce();
 
       const updated = await updateBatch(1234, {
         comment: 'Lote modificado',
@@ -215,13 +229,20 @@ describe('Batches API Layer', () => {
 
       expect(updated.created_at).toBe('2026-01-01T00:00:00.000Z');
       expect(updated.comment).toBe('Lote modificado');
+      expect(updated.summary?.version).toBe(1);
+      expect(firestore.updateDoc).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'batches/1234' }),
+        expect.objectContaining({ comment: 'Lote modificado', updated_at: expect.any(String) })
+      );
     });
 
     it('updates an uncreated batch setting fresh created_at date', async () => {
+      clearAllSessionCaches();
       vi.mocked(firestore.getDoc).mockResolvedValueOnce({
         exists: () => false,
         data: () => null
       } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
+      vi.mocked(firestore.updateDoc).mockResolvedValueOnce();
 
       const updated = await updateBatch(5678, {
         region_id: 1,
@@ -231,6 +252,7 @@ describe('Batches API Layer', () => {
       });
 
       expect(updated.created_at).toBeDefined();
+      expect(firestore.updateDoc).toHaveBeenCalledTimes(1);
     });
 
     it('retrieves all batches sorted by creation date descending', async () => {
@@ -591,8 +613,25 @@ describe('Batches API Layer', () => {
       ).toBe('100_SC_BETO_GOMEZ');
     });
 
-    it('creates a scout member with composite key and without undefined fields', async () => {
-      vi.mocked(firestore.setDoc).mockResolvedValueOnce();
+    it('creates a scout member with composite key, atomic batch summary update, and without undefined fields', async () => {
+      clearAllSessionCaches();
+      const setMock = vi.fn();
+      const updateMock = vi.fn();
+      const commitMock = vi.fn().mockResolvedValue(undefined);
+      vi.mocked(firestore.writeBatch).mockReturnValueOnce({
+        set: setMock,
+        update: updateMock,
+        delete: vi.fn(),
+        commit: commitMock
+      } as unknown as ReturnType<typeof firestore.writeBatch>);
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        docs: []
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDoc).mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({ id: 100, region_id: 0, district_id: 0, group_id: 0, created_at: '2026-01-01T00:00:00.000Z' })
+      } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
+
       const res = await createMember({
         ...mockMember,
         email: undefined,
@@ -600,7 +639,7 @@ describe('Batches API Layer', () => {
         exceptional_reason: undefined
       });
       expect(res.identity).toBe('V-12345678');
-      expect(firestore.setDoc).toHaveBeenCalledWith(
+      expect(setMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'scout_members/100_V-12345678' }),
         expect.not.objectContaining({
           email: undefined,
@@ -608,21 +647,45 @@ describe('Batches API Layer', () => {
           exceptional_reason: undefined
         })
       );
-      const writtenObject = vi.mocked(firestore.setDoc).mock.calls[0][1] as Record<string, unknown>;
+      expect(updateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'batches/100' }),
+        expect.objectContaining({
+          summary: expect.objectContaining({ version: 1, member_count: 1, eligible_count: 1 }),
+          updated_at: expect.any(String)
+        })
+      );
+      expect(commitMock).toHaveBeenCalledTimes(1);
+      const writtenObject = setMock.mock.calls[0][1] as Record<string, unknown>;
       Object.keys(writtenObject).forEach((key) => {
         expect(writtenObject[key]).not.toBeUndefined();
       });
     });
 
     it('persists explicit numeric 0 for region_id, district_id, and group_id when provided', async () => {
-      vi.mocked(firestore.setDoc).mockResolvedValueOnce();
+      clearAllSessionCaches();
+      const setMock = vi.fn();
+      const updateMock = vi.fn();
+      vi.mocked(firestore.writeBatch).mockReturnValueOnce({
+        set: setMock,
+        update: updateMock,
+        delete: vi.fn(),
+        commit: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ReturnType<typeof firestore.writeBatch>);
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        docs: []
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDoc).mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({ id: 100, region_id: 0, district_id: 0, group_id: 0, created_at: '2026-01-01T00:00:00.000Z' })
+      } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
+
       await createMember({
         ...mockMember,
         region_id: 0,
         district_id: 0,
         group_id: 0
       });
-      expect(firestore.setDoc).toHaveBeenCalledWith(
+      expect(setMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'scout_members/100_V-12345678' }),
         expect.objectContaining({
           region_id: 0,
@@ -632,8 +695,24 @@ describe('Batches API Layer', () => {
       );
     });
 
-    it('updates a scout member using composite key without undefined fields', async () => {
-      vi.mocked(firestore.setDoc).mockResolvedValueOnce();
+    it('updates a scout member using composite key and atomic batch summary update without undefined fields', async () => {
+      clearAllSessionCaches();
+      const setMock = vi.fn();
+      const updateMock = vi.fn();
+      vi.mocked(firestore.writeBatch).mockReturnValueOnce({
+        set: setMock,
+        update: updateMock,
+        delete: vi.fn(),
+        commit: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ReturnType<typeof firestore.writeBatch>);
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        docs: []
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDoc).mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({ id: 100, region_id: 0, district_id: 0, group_id: 0, created_at: '2026-01-01T00:00:00.000Z' })
+      } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
+
       const res = await updateMember({
         ...mockMember,
         recognition_code: 'REC-ABC123',
@@ -641,27 +720,41 @@ describe('Batches API Layer', () => {
         phone: undefined
       });
       expect(res.identity).toBe('V-12345678');
-      expect(firestore.setDoc).toHaveBeenCalledWith(
+      expect(setMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'scout_members/100_V-12345678' }),
         expect.objectContaining({ recognition_code: 'REC-ABC123' })
       );
-      const writtenObject = vi.mocked(firestore.setDoc).mock.calls[0][1] as Record<string, unknown>;
+      expect(updateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'batches/100' }),
+        expect.objectContaining({ summary: expect.objectContaining({ version: 1, member_count: 1 }) })
+      );
+      const writtenObject = setMock.mock.calls[0][1] as Record<string, unknown>;
       Object.keys(writtenObject).forEach((key) => {
         expect(writtenObject[key]).not.toBeUndefined();
       });
     });
 
-    it('persists members in chunks via batchUpdateMembers / batchSaveMembers', async () => {
+    it('persists members in chunks via batchUpdateMembers / batchSaveMembers with batch summary in final chunk', async () => {
+      clearAllSessionCaches();
       const setMock = vi.fn();
+      const updateMock = vi.fn();
       const commitMock = vi.fn().mockResolvedValue(undefined);
       vi.mocked(firestore.writeBatch).mockImplementation(
         () =>
           ({
             set: setMock,
+            update: updateMock,
             delete: vi.fn(),
             commit: commitMock
           }) as unknown as ReturnType<typeof firestore.writeBatch>
       );
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        docs: []
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDoc).mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({ id: 100, region_id: 0, district_id: 0, group_id: 0, created_at: '2026-01-01T00:00:00.000Z' })
+      } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
 
       const largeMembersList = Array.from({ length: 500 }, (_, idx) => ({
         ...mockMember,
@@ -672,14 +765,23 @@ describe('Batches API Layer', () => {
       const saved = await batchUpdateMembers(largeMembersList, 'user-123');
       expect(saved).toHaveLength(500);
       expect(batchSaveMembers).toBe(batchUpdateMembers);
-      // 500 items with default chunkSize=450 -> 2 batch commits (450 + 50)
+      // 500 member sets + 1 batch summary update = 501 ops -> 2 chunks (450 + 51)
       expect(firestore.writeBatch).toHaveBeenCalledTimes(2);
       expect(commitMock).toHaveBeenCalledTimes(2);
       expect(setMock).toHaveBeenCalledTimes(500);
+      expect(updateMock).toHaveBeenCalledTimes(1);
     });
 
-    it('deletes a scout member by exact doc ID without evicting other S/C members from cache', async () => {
+    it('deletes a scout member by exact doc ID atomically with batch summary update without evicting other S/C members from cache', async () => {
       clearAllSessionCaches();
+      const batch700 = {
+        id: 700,
+        region_id: 0,
+        district_id: 0,
+        group_id: 0,
+        created_at: '2026-01-01T00:00:00.000Z',
+        user_id: 'uid-del'
+      };
       const sc1 = {
         ...mockMember,
         identity: 'S/C',
@@ -697,21 +799,37 @@ describe('Batches API Layer', () => {
         user_id: 'uid-del'
       };
 
-      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
-        docs: [
-          { id: '700_REC-SC0001', data: () => sc1 },
-          { id: '700_REC-SC0002', data: () => sc2 }
-        ]
-      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDocs)
+        .mockResolvedValueOnce({
+          docs: [{ data: () => batch700 }]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>)
+        .mockResolvedValueOnce({
+          docs: [
+            { id: '700_REC-SC0001', data: () => sc1 },
+            { id: '700_REC-SC0002', data: () => sc2 }
+          ]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
 
       const loaded = await getAllMembers('uid-del');
       expect(loaded).toHaveLength(2);
 
-      vi.mocked(firestore.deleteDoc).mockResolvedValueOnce();
-      await deleteBatchMember(sc1);
+      const deleteMock = vi.fn();
+      const updateMock = vi.fn();
+      vi.mocked(firestore.writeBatch).mockReturnValueOnce({
+        set: vi.fn(),
+        update: updateMock,
+        delete: deleteMock,
+        commit: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ReturnType<typeof firestore.writeBatch>);
 
-      expect(firestore.deleteDoc).toHaveBeenCalledWith(
+      await deleteBatchMember(sc1, 'uid-del');
+
+      expect(deleteMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'scout_members/700_REC-SC0001' })
+      );
+      expect(updateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'batches/700' }),
+        expect.objectContaining({ summary: expect.objectContaining({ member_count: 1 }) })
       );
       const remaining = await getAllMembers('uid-del');
       expect(remaining).toHaveLength(1);
@@ -730,19 +848,43 @@ describe('Batches API Layer', () => {
       vi.mocked(firestore.getDocs).mockResolvedValueOnce({
         docs: [{ id: 'LEGACY_RAW_12345678', data: () => legacyMember }]
       } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDoc).mockResolvedValueOnce({
+        exists: () => true,
+        data: () => ({ id: 701, region_id: 0, district_id: 0, group_id: 0, created_at: '2026-01-01T00:00:00.000Z' })
+      } as unknown as Awaited<ReturnType<typeof firestore.getDoc>>);
 
-      await getMembersByBatchId(701);
+      await getMembersByBatchId(701, 'uid-legacy');
 
-      vi.mocked(firestore.deleteDoc).mockResolvedValueOnce();
-      await deleteBatchMember(legacyMember);
+      const deleteMock = vi.fn();
+      const updateMock = vi.fn();
+      vi.mocked(firestore.writeBatch).mockReturnValueOnce({
+        set: vi.fn(),
+        update: updateMock,
+        delete: deleteMock,
+        commit: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ReturnType<typeof firestore.writeBatch>);
 
-      expect(firestore.deleteDoc).toHaveBeenCalledWith(
+      await deleteBatchMember(legacyMember, 'uid-legacy');
+
+      expect(deleteMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'scout_members/LEGACY_RAW_12345678' })
+      );
+      expect(updateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'batches/701' }),
+        expect.objectContaining({ summary: expect.objectContaining({ member_count: 0 }) })
       );
     });
 
     it('atomically migrates member doc ID and swaps warm session cache via saveBatchMemberUpdates', async () => {
       clearAllSessionCaches();
+      const batch702 = {
+        id: 702,
+        region_id: 0,
+        district_id: 0,
+        group_id: 0,
+        created_at: '2026-01-01T00:00:00.000Z',
+        user_id: 'uid-mig'
+      };
       const previousMember = {
         ...mockMember,
         identity: '11111119',
@@ -755,16 +897,22 @@ describe('Batches API Layer', () => {
         identity: '11111118'
       };
 
-      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
-        docs: [{ id: '702_11111119', data: () => previousMember }]
-      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDocs)
+        .mockResolvedValueOnce({
+          docs: [{ data: () => batch702 }]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>)
+        .mockResolvedValueOnce({
+          docs: [{ id: '702_11111119', data: () => previousMember }]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
       await getAllMembers('uid-mig');
 
       const setMock = vi.fn();
+      const updateMock = vi.fn();
       const deleteMock = vi.fn();
       const commitMock = vi.fn().mockResolvedValue(undefined);
       vi.mocked(firestore.writeBatch).mockReturnValueOnce({
         set: setMock,
+        update: updateMock,
         delete: deleteMock,
         commit: commitMock
       } as unknown as ReturnType<typeof firestore.writeBatch>);
@@ -777,6 +925,10 @@ describe('Batches API Layer', () => {
       );
       expect(deleteMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'scout_members/702_11111119' })
+      );
+      expect(updateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'batches/702' }),
+        expect.objectContaining({ summary: expect.objectContaining({ member_count: 1, pending_count: 1 }) })
       );
       expect(commitMock).toHaveBeenCalledTimes(1);
 
@@ -834,19 +986,28 @@ describe('Batches API Layer', () => {
       expect(list[0].identity).toBe('V-12345678');
     });
 
-    it('gets all members directly by user_id in a single query without N+1 batch queries', async () => {
-      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
-        docs: [{ data: () => mockMember }]
-      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+    it('gets all members via unified per-batch cache without duplicate batch reads', async () => {
+      clearAllSessionCaches();
+      vi.mocked(firestore.getDocs)
+        .mockResolvedValueOnce({
+          docs: [{ data: () => ({ id: 100, created_at: '2026-01-01T00:00:00.000Z', user_id: 'test-user-uid' }) }]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>)
+        .mockResolvedValueOnce({
+          docs: [{ data: () => mockMember }]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
 
       const list = await getAllMembers('test-user-uid');
       expect(list).toHaveLength(1);
       expect(list[0].identity).toBe('V-12345678');
-      expect(firestore.getDocs).toHaveBeenCalledTimes(1);
-      expect(firestore.where).toHaveBeenCalledWith('user_id', '==', 'test-user-uid');
+      expect(firestore.getDocs).toHaveBeenCalledTimes(2);
+      // Repeat call served from per-batch cache with 0 Firestore reads
+      const repeat = await getAllMembers('test-user-uid');
+      expect(repeat).toHaveLength(1);
+      expect(firestore.getDocs).toHaveBeenCalledTimes(2);
     });
 
-    it('returns empty array when target user is empty or has no members', async () => {
+    it('returns empty array when target user is empty or has no batches', async () => {
+      clearAllSessionCaches();
       const listEmptyUser = await getAllMembers('');
       expect(listEmptyUser).toEqual([]);
 
@@ -907,15 +1068,20 @@ describe('Batches API Layer', () => {
     });
 
     it('preserves multiple members with generic identity across batches in getAllMembers', async () => {
+      clearAllSessionCaches();
       const member1 = { ...mockMember, identity: 'S/C', recognition_code: 'CCRL-01', first_names: 'Ana', batch_id: 100 };
       const member2 = { ...mockMember, identity: 'S/C', recognition_code: 'CCRL-02', first_names: 'Beto', batch_id: 100 };
 
-      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
-        docs: [
-          { data: () => member1 },
-          { data: () => member2 }
-        ]
-      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      vi.mocked(firestore.getDocs)
+        .mockResolvedValueOnce({
+          docs: [{ data: () => ({ id: 100, created_at: '2026-01-01T00:00:00.000Z', user_id: 'test-user-uid' }) }]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>)
+        .mockResolvedValueOnce({
+          docs: [
+            { data: () => member1 },
+            { data: () => member2 }
+          ]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
 
       const list = await getAllMembers('test-user-uid');
       expect(list).toHaveLength(2);
@@ -1047,10 +1213,21 @@ describe('Batches API Layer', () => {
       expect(firestore.getDoc).not.toHaveBeenCalled();
 
       // Verify legacyDocIds map survived F5 hydration
-      vi.mocked(firestore.deleteDoc).mockResolvedValueOnce();
-      await deleteBatchMember(legacyMember);
-      expect(firestore.deleteDoc).toHaveBeenCalledWith(
+      const deleteMock = vi.fn();
+      const updateMock = vi.fn();
+      vi.mocked(firestore.writeBatch).mockReturnValueOnce({
+        set: vi.fn(),
+        update: updateMock,
+        delete: deleteMock,
+        commit: vi.fn().mockResolvedValue(undefined)
+      } as unknown as ReturnType<typeof firestore.writeBatch>);
+      await deleteBatchMember(legacyMember, 'test-user-uid');
+      expect(deleteMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'scout_members/LEGACY_F5_DOC_88888881' })
+      );
+      expect(updateMock).toHaveBeenCalledWith(
+        expect.objectContaining({ path: 'batches/801' }),
+        expect.objectContaining({ summary: expect.objectContaining({ member_count: 0 }) })
       );
     });
 
@@ -1105,40 +1282,32 @@ describe('Batches API Layer', () => {
       expect(firestore.getDoc).toHaveBeenCalledTimes(2);
     });
 
-    it('deletes warm batch members directly from cache with 0 Firestore getDocs reads', async () => {
+    it('queries Firestore directly in deleteBatch so rare destructive deletes never orphan remote members', async () => {
       clearAllSessionCaches();
-      const warmMember = {
-        ...mockMember,
-        identity: 'V-66666666',
-        batch_id: 920,
-        user_id: 'test-user-uid'
-      };
+      const remoteMemberRef = { path: 'scout_members/920_V-66666666' };
       vi.mocked(firestore.getDocs).mockResolvedValueOnce({
-        docs: [{ id: '920_V-66666666', data: () => warmMember }]
+        docs: [{ id: '920_V-66666666', ref: remoteMemberRef }]
       } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
-
-      await getAllMembers('test-user-uid');
-      expect(firestore.getDocs).toHaveBeenCalledTimes(1);
 
       const deleteMock = vi.fn();
       const commitMock = vi.fn().mockResolvedValue(undefined);
       vi.mocked(firestore.writeBatch).mockReturnValueOnce({
+        set: vi.fn(),
+        update: vi.fn(),
         delete: deleteMock,
         commit: commitMock
       } as unknown as ReturnType<typeof firestore.writeBatch>);
 
-      await deleteBatch(920);
+      await deleteBatch(920, 'test-user-uid');
       expect(firestore.getDocs).toHaveBeenCalledTimes(1);
-      expect(deleteMock).toHaveBeenCalledWith(
-        expect.objectContaining({ path: 'scout_members/920_V-66666666' })
-      );
+      expect(deleteMock).toHaveBeenCalledWith(remoteMemberRef);
       expect(deleteMock).toHaveBeenCalledWith(
         expect.objectContaining({ path: 'batches/920' })
       );
       expect(commitMock).toHaveBeenCalledTimes(1);
     });
 
-    it('awaits in-flight getAllMembers in getMembersByBatchId instead of issuing a duplicate query', async () => {
+    it('deduplicates concurrent in-flight getMembersByBatchIds and getMembersByBatchId calls', async () => {
       clearAllSessionCaches();
       let resolveDocs!: (val: unknown) => void;
       vi.mocked(firestore.getDocs).mockImplementationOnce(
@@ -1148,8 +1317,8 @@ describe('Batches API Layer', () => {
           }) as ReturnType<typeof firestore.getDocs>
       );
 
-      const allPromise = getAllMembers('test-user-uid');
-      const batchPromise = getMembersByBatchId(930);
+      const multiPromise = getMembersByBatchIds([930, 931], 'test-user-uid');
+      const singlePromise = getMembersByBatchId(930, 'test-user-uid');
 
       await vi.waitFor(() => {
         expect(firestore.getDocs).toHaveBeenCalledTimes(1);
@@ -1164,11 +1333,83 @@ describe('Batches API Layer', () => {
         ]
       });
 
-      const [all, byBatch] = await Promise.all([allPromise, batchPromise]);
-      expect(all).toHaveLength(1);
+      const [multi, byBatch] = await Promise.all([multiPromise, singlePromise]);
+      expect(multi).toHaveLength(1);
       expect(byBatch).toHaveLength(1);
       expect(byBatch[0].identity).toBe('V-55555555');
       expect(firestore.getDocs).toHaveBeenCalledTimes(1);
+
+      // Empty batch 931 was explicitly cached as [] -> 0 extra Firestore reads
+      const emptyBatch = await getMembersByBatchId(931, 'test-user-uid');
+      expect(emptyBatch).toEqual([]);
+      expect(firestore.getDocs).toHaveBeenCalledTimes(1);
+    });
+
+    it('re-fetches only batches whose updated_at ETag advanced and chunks >30 missing IDs into groups of 30', async () => {
+      const adapter = createInMemoryPersistentAdapter();
+      setPersistentCacheAdapterForTests(adapter);
+      clearAllSessionCaches();
+
+      // Seed batches catalog with v1 timestamp
+      vi.mocked(firestore.getDocs)
+        .mockResolvedValueOnce({
+          docs: [
+            { data: () => ({ id: 1001, created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', user_id: 'etag-uid' }) },
+            { data: () => ({ id: 1002, created_at: '2026-01-02T00:00:00.000Z', updated_at: '2026-01-02T00:00:00.000Z', user_id: 'etag-uid' }) }
+          ]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>)
+        .mockResolvedValueOnce({
+          docs: [
+            { id: '1001_V-1', data: () => ({ ...mockMember, identity: 'V-1', batch_id: 1001, user_id: 'etag-uid' }) },
+            { id: '1002_V-2', data: () => ({ ...mockMember, identity: 'V-2', batch_id: 1002, user_id: 'etag-uid' }) }
+          ]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+
+      await getAllBatches('etag-uid');
+      const initial = await getMembersByBatchIds([1001, 1002], 'etag-uid');
+      expect(initial).toHaveLength(2);
+      expect(firestore.getDocs).toHaveBeenCalledTimes(2);
+
+      // Simulate forceRefresh where batch 1002 updated_at advanced, batch 1001 unchanged
+      vi.mocked(firestore.getDocs)
+        .mockResolvedValueOnce({
+          docs: [
+            { data: () => ({ id: 1001, created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z', user_id: 'etag-uid' }) },
+            { data: () => ({ id: 1002, created_at: '2026-01-02T00:00:00.000Z', updated_at: '2026-02-01T00:00:00.000Z', user_id: 'etag-uid' }) }
+          ]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>)
+        .mockResolvedValueOnce({
+          docs: [
+            { id: '1002_V-2', data: () => ({ ...mockMember, identity: 'V-2', first_names: 'Actualizado', batch_id: 1002, user_id: 'etag-uid' }) }
+          ]
+        } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+
+      await getAllBatches('etag-uid', { forceRefresh: true });
+      const refreshed = await getMembersByBatchIds([1001, 1002], 'etag-uid');
+      expect(refreshed.find((m) => m.batch_id === 1002)?.first_names).toBe('Actualizado');
+      // Only batch 1002 was re-queried (not 1001)
+      expect(firestore.where).toHaveBeenLastCalledWith('batch_id', '==', 1002);
+
+      // Verify 35 missing batch IDs split into 2 queries (30 + 5)
+      const batchIds35 = Array.from({ length: 35 }, (_, idx) => 2000 + idx);
+      vi.mocked(firestore.getDocs).mockResolvedValue({
+        docs: []
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
+      const callsBefore = vi.mocked(firestore.getDocs).mock.calls.length;
+      await getMembersByBatchIds(batchIds35, 'etag-uid');
+      expect(vi.mocked(firestore.getDocs).mock.calls.length - callsBefore).toBe(2);
+    });
+
+    it('rejects saveBatchMemberUpdates spanning multiple distinct batch IDs', async () => {
+      await expect(
+        saveBatchMemberUpdates(
+          [
+            { next: { ...mockMember, batch_id: 100 } },
+            { next: { ...mockMember, identity: 'V-2', batch_id: 200 } }
+          ],
+          'test-user-uid'
+        )
+      ).rejects.toThrow('único lote');
     });
 
     it('persists cold deep-link batch and member lookups (including null misses) across simulated F5', async () => {
@@ -1222,9 +1463,9 @@ describe('Batches API Layer', () => {
       expect(firestore.getDoc).toHaveBeenCalledTimes(2);
       expect(firestore.getDocs).toHaveBeenCalledTimes(1);
 
-      // updateBatch and deleteBatch resolve from persisted cache with 0 Firestore reads even when RAM is cold
+      // updateBatch resolves from persisted cache with 0 Firestore reads even when RAM is cold
       clearAllSessionCaches();
-      vi.mocked(firestore.setDoc).mockResolvedValueOnce();
+      vi.mocked(firestore.updateDoc).mockResolvedValueOnce();
       const updated = await updateBatch(940, {
         comment: 'Updated Cold',
         region_id: 1,
@@ -1235,6 +1476,7 @@ describe('Batches API Layer', () => {
       expect(updated.created_at).toBe('2026-11-24T00:00:00.000Z');
       expect(firestore.getDoc).toHaveBeenCalledTimes(2);
 
+      // deleteBatch queries Firestore directly to avoid orphaning remote members
       clearAllSessionCaches();
       const deleteMock = vi.fn();
       const commitMock = vi.fn().mockResolvedValue(undefined);
@@ -1242,12 +1484,14 @@ describe('Batches API Layer', () => {
         delete: deleteMock,
         commit: commitMock
       } as unknown as ReturnType<typeof firestore.writeBatch>);
+      const coldMemberRef = { path: 'scout_members/940_V-94000001' };
+      vi.mocked(firestore.getDocs).mockResolvedValueOnce({
+        docs: [{ id: '940_V-94000001', ref: coldMemberRef }]
+      } as unknown as Awaited<ReturnType<typeof firestore.getDocs>>);
 
       await deleteBatch(940, 'test-user-uid');
-      expect(firestore.getDocs).toHaveBeenCalledTimes(1);
-      expect(deleteMock).toHaveBeenCalledWith(
-        expect.objectContaining({ path: 'scout_members/940_V-94000001' })
-      );
+      expect(firestore.getDocs).toHaveBeenCalledTimes(2);
+      expect(deleteMock).toHaveBeenCalledWith(coldMemberRef);
       expect(deleteMock).toHaveBeenCalledWith(expect.objectContaining({ path: 'batches/940' }));
     });
   });

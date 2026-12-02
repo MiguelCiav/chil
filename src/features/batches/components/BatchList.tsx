@@ -17,7 +17,7 @@ import { DataTable } from '../../../components/DataTable';
 import { ErrorAlert } from '../../../components/ErrorAlert';
 import { Pagination } from '../../../components/Pagination';
 import { Select } from '../../../components/Select';
-import { Toast } from '../../../components/Toast';
+import { Toast, type ToastVariant } from '../../../components/Toast';
 import { buildCommonFilterBadges, FilterCard, HierarchyFilterSelects } from '../../../domain/components';
 import {
   useWalkthrough,
@@ -27,7 +27,6 @@ import {
 import {
   getAllBatches,
   getBatchById,
-  getAllMembers,
   getMembersByBatchId,
   getHierarchyData,
   deleteBatch,
@@ -41,17 +40,18 @@ import {
   RecognitionType
 } from '../../recognitions';
 import {
+  BATCH_SUMMARY_VERSION,
   Batch,
-  ScoutMember,
   Region,
   District,
   ScoutGroup
 } from '../types';
 import { useAuth } from '../../auth';
 import {
-  CompletenessStatus,
+  BatchListCompletenessStatus,
+  buildLegacyBatchFallbackProjection,
   consolidateMergedGroupTokens,
-  deriveBatchTerritorialProjection
+  hydrateBatchProjectionFromSummary
 } from '../utils/batchTerritorial';
 import {
   BatchRowData,
@@ -93,7 +93,6 @@ export const BatchList: React.FC = () => {
   });
 
   const [batches, setBatches] = useState<Batch[]>([]);
-  const [members, setMembers] = useState<ScoutMember[]>([]);
   const [regions, setRegions] = useState<Region[]>([]);
   const [districts, setDistricts] = useState<District[]>([]);
   const [groups, setGroups] = useState<ScoutGroup[]>([]);
@@ -109,20 +108,25 @@ export const BatchList: React.FC = () => {
   // Toast notification
   const [showToast, setShowToast] = useState(false);
   const [toastMessage, setToastMessage] = useState('');
+  const [toastVariant, setToastVariant] = useState<ToastVariant>('success');
   const toastTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [downloadingId, setDownloadingId] = useState<number | null>(null);
   const zipDownload = useCertificateZipDownload();
 
-  const triggerToast = useCallback((message: string, durationMs = 4000) => {
-    if (toastTimeoutRef.current) {
-      clearTimeout(toastTimeoutRef.current);
-    }
-    setToastMessage(message);
-    setShowToast(true);
-    toastTimeoutRef.current = setTimeout(() => {
-      setShowToast(false);
-    }, durationMs);
-  }, []);
+  const triggerToast = useCallback(
+    (message: string, durationMs = 4000, variant: ToastVariant = 'success') => {
+      if (toastTimeoutRef.current) {
+        clearTimeout(toastTimeoutRef.current);
+      }
+      setToastMessage(message);
+      setToastVariant(variant);
+      setShowToast(true);
+      toastTimeoutRef.current = setTimeout(() => {
+        setShowToast(false);
+      }, durationMs);
+    },
+    []
+  );
 
   useEffect(() => {
     return () => {
@@ -198,10 +202,11 @@ export const BatchList: React.FC = () => {
     });
 
     if (filters.selectedCompleteness) {
-      const completenessLabels: Record<CompletenessStatus, string> = {
+      const completenessLabels: Record<BatchListCompletenessStatus, string> = {
         complete: 'Todos registrados',
         pending: 'Registros pendientes',
-        empty: 'Sin miembros'
+        empty: 'Sin miembros',
+        unknown: 'Sin calcular'
       };
       badges.push({
         id: 'completeness',
@@ -226,13 +231,11 @@ export const BatchList: React.FC = () => {
     setLoadError(null);
     Promise.all([
       getAllBatches(user?.uid),
-      getAllMembers(user?.uid),
       getHierarchyData(),
       getAllRecognitionTypes(user?.uid)
     ])
-      .then(([bList, mList, hierarchy, recTypes]) => {
+      .then(([bList, hierarchy, recTypes]) => {
         setBatches(bList);
-        setMembers(mList);
         setRegions(hierarchy.regions);
         setDistricts(hierarchy.districts);
         setGroups(hierarchy.groups);
@@ -262,34 +265,61 @@ export const BatchList: React.FC = () => {
   const { startDownload } = zipDownload;
 
   const handleDownloadPDF = useCallback(
-    (batchId: number) => {
+    async (batchId: number) => {
+      if (downloadingId === batchId) {
+        return;
+      }
+
+      setDownloadingId(batchId);
+      let targetBatch: Batch | null;
+      let batchMembers: Awaited<ReturnType<typeof getMembersByBatchId>>;
+
+      try {
+        targetBatch = batches.find(b => b.id === batchId) || (await getBatchById(batchId));
+        if (!targetBatch) {
+          throw new Error('Lote no encontrado');
+        }
+
+        batchMembers = await getMembersByBatchId(batchId);
+        const eligibleMembers = batchMembers.filter(
+          m => m.status === 'active' || m.status === 'exceptional'
+        );
+
+        if (eligibleMembers.length === 0) {
+          setDownloadingId(null);
+          triggerToast(
+            'Este lote no tiene miembros elegibles para descargar certificados.',
+            4000,
+            'warning'
+          );
+          return;
+        }
+      } catch (err) {
+        setDownloadingId(null);
+        console.error('Error downloading PDF:', err);
+        alert('Error al generar los reconocimientos en ZIP.');
+        return;
+      }
+
+      const resolvedBatch = targetBatch;
+      const resolvedMembers = batchMembers;
+
       void startDownload(
         async ({ onProgress, signal }) => {
-          setDownloadingId(batchId);
           try {
-            const targetBatch = batches.find(b => b.id === batchId) || (await getBatchById(batchId));
-            if (!targetBatch) throw new Error('Lote no encontrado');
             if (signal.aborted) {
               throw new DOMException('Aborted', 'AbortError');
             }
 
-            let batchMembers = members.filter(m => m.batch_id === batchId);
-            if (batchMembers.length === 0) {
-              batchMembers = await getMembersByBatchId(batchId);
-              if (signal.aborted) {
-                throw new DOMException('Aborted', 'AbortError');
-              }
-            }
-
             let recType: RecognitionType | null = null;
-            if (targetBatch.recognition_type) {
+            if (resolvedBatch.recognition_type) {
               const matchedCatalog = recognitionTypes.find(
                 r =>
-                  r.id === targetBatch.recognition_type ||
-                  r.name.toLowerCase() === targetBatch.recognition_type?.toLowerCase()
+                  r.id === resolvedBatch.recognition_type ||
+                  r.name.toLowerCase() === resolvedBatch.recognition_type?.toLowerCase()
               );
               recType = await getRecognitionTypeById(
-                matchedCatalog?.id ?? targetBatch.recognition_type
+                matchedCatalog?.id ?? resolvedBatch.recognition_type
               );
               if (signal.aborted) {
                 throw new DOMException('Aborted', 'AbortError');
@@ -297,8 +327,8 @@ export const BatchList: React.FC = () => {
             }
 
             return await generateBatchCertificatesZip({
-              batch: targetBatch,
-              members: batchMembers,
+              batch: resolvedBatch,
+              members: resolvedMembers,
               recognition: recType,
               hierarchy: { regions, districts, groups },
               onProgress,
@@ -310,9 +340,11 @@ export const BatchList: React.FC = () => {
         },
         {
           scopeLabel: `Lote #${batchId}`,
-          initialTotal: 0,
+          initialTotal: resolvedMembers.filter(
+            m => m.status === 'active' || m.status === 'exceptional'
+          ).length,
           onSuccess: (fileName) => {
-            triggerToast(`Reconocimientos descargados: ${fileName}`, 4000);
+            triggerToast(`Reconocimientos descargados: ${fileName}`, 4000, 'success');
           },
           onError: (err) => {
             console.error('Error downloading PDF:', err);
@@ -321,7 +353,7 @@ export const BatchList: React.FC = () => {
         }
       );
     },
-    [startDownload, batches, members, recognitionTypes, regions, districts, groups, triggerToast]
+    [downloadingId, startDownload, batches, recognitionTypes, regions, districts, groups, triggerToast]
   );
 
   const handleDeleteClick = useCallback((rowData: BatchRowData) => {
@@ -336,10 +368,9 @@ export const BatchList: React.FC = () => {
     try {
       await deleteBatch(batchToDelete.id);
       setBatches(prev => prev.filter(b => b.id !== batchToDelete.id));
-      setMembers(prev => prev.filter(m => m.batch_id !== batchToDelete.id));
       setIsDeleteModalOpen(false);
       setBatchToDelete(null);
-      triggerToast('Lote eliminado exitosamente', 3000);
+      triggerToast('Lote eliminado exitosamente', 3000, 'success');
     } catch (err) {
       console.error("Error deleting batch:", err);
       alert("Error al eliminar el lote.");
@@ -348,47 +379,64 @@ export const BatchList: React.FC = () => {
     }
   };
 
-  // Group members by batch ID (shared by tableData and MergeBatchesModal preview)
-  const membersByBatchId = useMemo(() => {
-    const grouped = new Map<number, ScoutMember[]>();
-    for (const member of members) {
-      if (member.batch_id === undefined) continue;
-      const list = grouped.get(member.batch_id);
-      if (list) {
-        list.push(member);
-      } else {
-        grouped.set(member.batch_id, [member]);
-      }
-    }
-    return grouped;
-  }, [members]);
-
-  // Format table rows
+  // Format table rows strictly from Batch.summary or legacy fallback (0 scout_members reads)
   const tableData = useMemo<BatchRowData[]>(() => {
     const hierarchy = { regions, districts, groups };
 
     return batches.map(batch => {
-      const batchMembers = membersByBatchId.get(batch.id) ?? [];
-      const projection = deriveBatchTerritorialProjection(batchMembers, batch, hierarchy);
+      if (batch.summary?.version === BATCH_SUMMARY_VERSION) {
+        const projection = hydrateBatchProjectionFromSummary(batch.summary, hierarchy);
+        return {
+          id: batch.id,
+          batch,
+          hasSummary: true,
+          created_at: batch.created_at,
+          formattedDate: formatBatchDate(batch.created_at),
+          regionTokens: projection.regionTokens,
+          districtTokens: projection.districtTokens,
+          groupTokens: projection.groupTokens,
+          completenessStatus: projection.completenessStatus,
+          completenessLabel: projection.completenessLabel,
+          pendingCount: projection.pendingCount,
+          eligibleCount: projection.eligibleCount,
+          recognitionName: resolveRecognitionName(batch.recognition_type),
+          recognitionType: batch.recognition_type ?? '',
+          memberCount: projection.memberCount
+        };
+      }
 
+      const fallback = buildLegacyBatchFallbackProjection(batch, hierarchy);
       return {
         id: batch.id,
         batch,
+        hasSummary: false,
         created_at: batch.created_at,
         formattedDate: formatBatchDate(batch.created_at),
-        regionTokens: projection.regionTokens,
-        districtTokens: projection.districtTokens,
-        groupTokens: projection.groupTokens,
-        completenessStatus: projection.completenessStatus,
-        completenessLabel: projection.completenessLabel,
-        pendingCount: projection.pendingCount,
-        eligibleCount: projection.eligibleCount,
+        regionTokens: fallback.regionTokens,
+        districtTokens: fallback.districtTokens,
+        groupTokens: fallback.groupTokens,
+        completenessStatus: fallback.completenessStatus,
+        completenessLabel: fallback.completenessLabel,
+        pendingCount: fallback.pendingCount,
+        eligibleCount: fallback.eligibleCount,
         recognitionName: resolveRecognitionName(batch.recognition_type),
         recognitionType: batch.recognition_type ?? '',
-        memberCount: projection.memberCount
+        memberCount: fallback.memberCount
       };
     });
-  }, [batches, membersByBatchId, regions, districts, groups, resolveRecognitionName]);
+  }, [batches, regions, districts, groups, resolveRecognitionName]);
+
+  const uncalculatedBatchCount = useMemo(
+    () => tableData.filter(row => !row.hasSummary).length,
+    [tableData]
+  );
+
+  const hasTerritorialOrCompletenessFilter = Boolean(
+    filters.selectedRegion ||
+      filters.selectedDistrict ||
+      filters.selectedGroup ||
+      filters.selectedCompleteness
+  );
 
   const filteredData = useMemo(() => {
     return getFilteredBatchRows(tableData, filters);
@@ -442,33 +490,24 @@ export const BatchList: React.FC = () => {
           groupTokens: row.groupTokens,
           groupName: consolidateMergedGroupTokens([row.groupTokens]),
           recognitionName: row.recognitionName,
-          memberCount: row.memberCount,
-          members: membersByBatchId.get(row.id) ?? []
+          memberCount: row.memberCount
         };
       })
       .filter((b): b is BatchMergeOption => b !== null);
-  }, [rowSelection, tableData, membersByBatchId]);
+  }, [rowSelection, tableData]);
 
-  const handleMergeSuccess = useCallback(async (newBatch: Batch) => {
+  const handleMergeSuccess = useCallback((newBatch: Batch) => {
     // 1. Show success toast
-    triggerToast(`¡Lotes fusionados exitosamente en el Lote #${newBatch.id}!`, 4000);
+    triggerToast(`¡Lotes fusionados exitosamente en el Lote #${newBatch.id}!`, 4000, 'success');
 
     // 2. Clear selection and close modal
     setRowSelection({});
     setIsMergeModalOpen(false);
 
-    // 3. Update local state: remove merged batch IDs and add new batch
+    // 3. Update local state: remove merged batch IDs and add new batch (already carries fresh summary)
     const mergedIds = new Set(selectedBatches.map(b => b.id));
     setBatches(prev => [newBatch, ...prev.filter(b => !mergedIds.has(b.id))]);
-
-    // 4. Refresh members to have updated batch_id
-    try {
-      const refreshedMembers = await getAllMembers(user?.uid);
-      setMembers(refreshedMembers);
-    } catch (err) {
-      console.error('Error refreshing members after merge:', err);
-    }
-  }, [selectedBatches, triggerToast, user?.uid]);
+  }, [selectedBatches, triggerToast]);
 
   return (
     <div className="max-w-7xl mx-auto space-y-6 font-sans py-2">
@@ -476,7 +515,7 @@ export const BatchList: React.FC = () => {
       {showToast && (
         <Toast
           message={toastMessage}
-          variant="success"
+          variant={toastVariant}
           onDismiss={() => setShowToast(false)}
         />
       )}
@@ -588,14 +627,27 @@ export const BatchList: React.FC = () => {
           size="sm"
           aria-label="Filtrar por completitud"
           value={filters.selectedCompleteness}
-          onChange={e => updateFilter('selectedCompleteness', e.target.value as '' | CompletenessStatus)}
+          onChange={e => updateFilter('selectedCompleteness', e.target.value as '' | BatchListCompletenessStatus)}
         >
           <option value="">Todos los estados</option>
           <option value="complete">Todos registrados</option>
           <option value="pending">Registros pendientes</option>
           <option value="empty">Sin miembros</option>
+          {uncalculatedBatchCount > 0 && <option value="unknown">Sin calcular</option>}
         </Select>
       </FilterCard>
+
+      {uncalculatedBatchCount > 0 && hasTerritorialOrCompletenessFilter && (
+        <div
+          role="status"
+          className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 flex items-center gap-2"
+        >
+          <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" aria-hidden="true" />
+          <span>
+            Hay {uncalculatedBatchCount} lote(s) antiguos sin resumen calculado; sus filtros territoriales y de completitud pueden ser parciales.
+          </span>
+        </div>
+      )}
 
       {/* Batches Data Table */}
       <Card data-walkthrough="batch-list-table">
