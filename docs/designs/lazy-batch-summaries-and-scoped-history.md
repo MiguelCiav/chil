@@ -1,7 +1,7 @@
 # Lazy-Loaded Batch Summaries, Scoped Historical Loading & Sync Hygiene
 
 *   **Author:** Miguel Ciavato
-*   **Status:** Proposed
+*   **Status:** Implemented
 *   **Date:** 2026-12-02
 
 --------------------------------------------------------------------------------
@@ -207,7 +207,7 @@ export interface Batch {
 }
 ```
 
-*   **Completeness semantics**: A batch member is counted in `pending_count` when `member.status === 'pending'` (awaiting Impeesa solvency verification) and in `eligible_count` when eligible for certificate ZIP generation (every non-pending member, i.e., `registered` or `exceptional`, matching `isMemberEligibleForCertificate` in [multi-territory-batch-attribution.md](./multi-territory-batch-attribution.md)). `member_count === 0` renders `"Sin miembros"`, `pending_count > 0` renders `"Registros pendientes (N)"`, and `member_count > 0 && pending_count === 0` renders `"Todos registrados"`.
+*   **Completeness semantics**: A batch member is counted in `pending_count` when `member.status === 'pending'` (awaiting Impeesa solvency verification) and in `eligible_count` when eligible for certificate ZIP generation (`member.status === 'active' || member.status === 'exceptional'`). `member_count === 0` renders `"Sin miembros"`, `pending_count > 0` renders `"Registros pendientes (N)"`, and `member_count > 0 && pending_count === 0` renders `"Todos registrados"`.
 *   **Territorial keys & edge cases**: Keys follow [multi-territory-batch-attribution.md](./multi-territory-batch-attribution.md): `'id:<n>'` for positive hierarchy IDs, `'nacional'` for national institutional batches/members (`isNationalInstitutional`), `'no_scout'` for non-Scout recipients (`allNoScout` when every member is non-Scout; suppressed when mixed with Scout groups unless explicitly represented), and `'0'` for `"No aplica"` / unassigned territory (including positive `"NO APLICA"` district records normalized to `'0'` and empty batches storing `['0']`). Arrays are stored sorted descending by member frequency and ascending by canonical ID (`id:<n>` numerically, followed by sentinel keys).
 *   **Zero `undefined` properties**: Every field is a required primitive or string array (Firestore's `ignoreUndefinedProperties` defaults to `false` in `getFirestore(app)`).
 *   **Label-free hydration**: Territory display names (`Región Capital`, `Nacional`, `No scout`, `No aplica`) and Spanish completeness labels are hydrated at read time from bundled `src/data/hierarchy.json` (0 Firestore reads). Label renames in `hierarchy.json` take effect immediately without backfill; structural parent reassignments (moving a group to another district or region) require re-running `--force` backfill (documented in [HIERARCHY_MAINTENANCE.md](../HIERARCHY_MAINTENANCE.md)). Because `/lotes` renders token labels without per-token breakdown counts, `TerritorialToken.count` becomes optional (`count?: number`) and is omitted during summary hydration.

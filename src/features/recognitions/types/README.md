@@ -7,7 +7,7 @@ Defines TypeScript interfaces, union types, Zod validation schema, and default/m
 - `index.ts:RecognitionFieldKey`: Union type of 9 field keys (`'full_name' | 'identity' | 'region' | 'district' | 'group' | 'unit' | 'issue_date' | 'recognition_code' | 'recognition_name'`).
 - `index.ts:RecognitionFieldConfig`: Interface for a placed certificate field's `id`, `field_key`, `label`, coordinates, typography, color, and alignment.
 - `index.ts:CertificateTemplate`: Interface for template `background_url`, `page_width`, `page_height`, optional `aspect_ratio`, `orientation`, and `fields`.
-- `index.ts:RecognitionType`: Interface for a recognition record (`id`, `name`, `created_at`, optional `user_id`, optional `template`).
+- `index.ts:RecognitionType`: Interface for a recognition record (`id`, `name`, `created_at`, optional `user_id`, optional `template`, optional `template_updated_at`).
 - `index.ts:TemplateFieldDefinition`: Interface for catalog field metadata, default styling/coordinates, and `mock_value`.
 - `index.ts:AVAILABLE_TEMPLATE_FIELDS`: Constant array of 9 `TemplateFieldDefinition` entries for all `RecognitionFieldKey` values.
 - `index.ts:MOCK_CERTIFICATE_DATA`: Constant `Record<RecognitionFieldKey, string>` with sample Spanish preview values.

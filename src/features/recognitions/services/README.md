@@ -8,7 +8,7 @@ Generates single-page, multi-page batch, and ZIP-bundled individual certificate 
 - `certificatePdfGenerator.ts:SCOUTS_PLANAR_FONT_FILE`: Constant `'Scouts-GT-Planar-Bold.ttf'`.
 - `certificatePdfGenerator.ts:SCOUTS_PLANAR_FONT_NAME`: Constant `'Scouts GT Planar'`.
 - `certificatePdfGenerator.ts:SCOUTS_PLANAR_FONT_URL`: Constant `'/fonts/Scouts-GT-Planar-Bold.ttf'`.
-- `certificatePdfGenerator.ts:HierarchyData`: Interface `{ regions: Region[]; districts: District[]; groups: ScoutGroup[] }`.
+- `certificatePdfGenerator.ts:HierarchyData`: Type re-exported from `../../../types` (`src/types/hierarchy.ts`: `{ regions: Region[]; districts: District[]; groups: ScoutGroup[] }`).
 - `certificatePdfGenerator.ts:BatchGenerationProgress`: Interface `{ current: number; total: number; percentage: number }`.
 - `certificatePdfGenerator.ts:BatchGenerationOptions`: Interface `{ onProgress?: ...; signal?: AbortSignal; chunkSize?: number; bucketSlug?: string }`.
 - `certificatePdfGenerator.ts:SingleCertificateParams`: Interface `{ member: ScoutMember; batch: Batch; recognition?: RecognitionType | null; hierarchy?: HierarchyData }`.
